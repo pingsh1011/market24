@@ -29,7 +29,7 @@ import yfinance as yf
 from flask import Flask, Response, jsonify, redirect, render_template_string, request
 
 GAP_PREVIEW_COOKIE = "m24_gap_pv"
-APP_BUILD = "perf-v1"
+APP_BUILD = "perf-v2"
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -171,6 +171,7 @@ _config: dict[str, Any] = {}
 _cache = TTLCache(int(os.getenv("CACHE_TTL_SECONDS", "45")))
 _earnings_bulk_cache = TTLCache(6 * 3600)
 _ref_close_cache = TTLCache(int(os.getenv("REF_CACHE_TTL_SECONDS", "3600")))
+_gap_accuracy_cache = TTLCache(int(os.getenv("GAP_ACCURACY_CACHE_TTL", "3600")))
 _history_logged: set[str] = set()
 _history_lock = Lock()
 _telegram_sent: set[str] = set()
@@ -1059,7 +1060,7 @@ def _fetch_gap_accuracy_raw() -> dict[str, Any]:
 
 
 def get_gap_accuracy_report() -> dict[str, Any]:
-    return _cache.get_or_set("gap_accuracy", _fetch_gap_accuracy_raw)
+    return _gap_accuracy_cache.get_or_set("gap_accuracy", _fetch_gap_accuracy_raw)
 
 
 def earnings_yahoo_symbol(ticker: str) -> str | None:
@@ -1871,17 +1872,36 @@ def _afterhours_close_from_intraday(series: pd.Series) -> float | None:
     return float(s.iloc[-1])
 
 
-def _fetch_reference_closes_raw(
-    tickers: list[str], ref_day: date
-) -> tuple[dict[str, float | None], str]:
-    """직전 거래일 애프터마켓(ET 16:00~20:00) 마감가. 실패 시 정규장 종가."""
+def _reference_cache_key(tickers: list[str], now: datetime | None = None) -> str:
+    ref_day = get_reference_trading_day(now)
+    return f"yfinance:ref:{ref_day.isoformat()}:" + ",".join(sorted(tickers))
+
+
+def _parse_reference_download(
+    df: pd.DataFrame, tickers: list[str]
+) -> dict[str, float | None]:
+    out: dict[str, float | None] = {t: None for t in tickers}
+    if df is None or df.empty:
+        return out
+    if isinstance(df.columns, pd.MultiIndex):
+        for ticker in tickers:
+            if ticker not in df.columns.get_level_values(0):
+                continue
+            px = _afterhours_close_from_intraday(df[ticker]["Close"])
+            if px is not None:
+                out[ticker] = px
+    elif len(tickers) == 1:
+        px = _afterhours_close_from_intraday(df["Close"])
+        if px is not None:
+            out[tickers[0]] = px
+    return out
+
+
+def _fetch_reference_chunk_intraday(
+    tickers: list[str], ref_day: date, end: date
+) -> dict[str, float | None]:
     if not tickers:
-        return {}, "—"
-
-    end = ref_day + timedelta(days=1)
-    closes: dict[str, float | None] = {t: None for t in tickers}
-    missing: list[str] = list(tickers)
-
+        return {}
     try:
         df = yf.download(
             tickers,
@@ -1894,22 +1914,32 @@ def _fetch_reference_closes_raw(
             progress=False,
             threads=True,
         )
-        if isinstance(df.columns, pd.MultiIndex):
-            for ticker in tickers:
-                if ticker not in df.columns.get_level_values(0):
-                    continue
-                px = _afterhours_close_from_intraday(df[ticker]["Close"])
+        return _parse_reference_download(df, tickers)
+    except Exception as exc:
+        logger.warning("intraday reference chunk failed: %s", exc)
+        return {t: None for t in tickers}
+
+
+def _fetch_reference_closes_raw(
+    tickers: list[str], ref_day: date
+) -> tuple[dict[str, float | None], str]:
+    """직전 거래일 애프터마켓(ET 16:00~20:00) 마감가. 실패 시 정규장 종가."""
+    if not tickers:
+        return {}, "—"
+
+    end = ref_day + timedelta(days=1)
+    closes: dict[str, float | None] = {t: None for t in tickers}
+    chunk_size = max(5, int(os.getenv("REF_FETCH_CHUNK", "20")))
+    chunks = [tickers[i : i + chunk_size] for i in range(0, len(tickers), chunk_size)]
+    workers = min(4, max(1, len(chunks)))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for partial in pool.map(lambda c: _fetch_reference_chunk_intraday(c, ref_day, end), chunks):
+            for ticker, px in partial.items():
                 if px is not None:
                     closes[ticker] = px
-                    missing = [t for t in missing if t != ticker]
-        elif len(tickers) == 1:
-            px = _afterhours_close_from_intraday(df["Close"])
-            if px is not None:
-                closes[tickers[0]] = px
-                missing = []
-    except Exception as exc:
-        logger.warning("intraday reference fetch failed: %s", exc)
 
+    missing = [t for t in tickers if closes.get(t) is None]
     if missing:
         try:
             daily = yf.download(
@@ -1940,11 +1970,18 @@ def _fetch_reference_closes_raw(
     return closes, label
 
 
+def peek_reference_closes(
+    tickers: list[str], now: datetime | None = None
+) -> tuple[dict[str, float | None], str] | None:
+    key = _reference_cache_key(tickers, now)
+    return _ref_close_cache.get_if_fresh(key)
+
+
 def get_reference_closes(
     tickers: list[str], now: datetime | None = None
 ) -> tuple[dict[str, float | None], str]:
+    key = _reference_cache_key(tickers, now)
     ref_day = get_reference_trading_day(now)
-    key = f"yfinance:ref:{ref_day.isoformat()}:" + ",".join(sorted(tickers))
     return _ref_close_cache.get_or_set(key, lambda: _fetch_reference_closes_raw(tickers, ref_day))
 
 
@@ -1975,6 +2012,7 @@ def build_shell_payload() -> dict[str, Any]:
         "kst_timeline": get_kst_timeline_info(now_et),
         "earnings_tags": dict(_earnings_snapshot) if _earnings_snapshot else {},
         "macro_events": get_macro_events_upcoming(14),
+        "reference_pending": gap_active,
         "earnings_pending": not bool(_earnings_snapshot),
         "features": {
             "telegram_configured": telegram_configured(),
@@ -2216,7 +2254,7 @@ def build_weekend_summary(
     }
 
 
-def build_dashboard_payload() -> dict[str, Any]:
+def build_dashboard_payload(*, include_reference: bool = True) -> dict[str, Any]:
     load_config()
     watchlist = get_watchlist()
     tickers = [item["ticker"] for item in watchlist]
@@ -2225,9 +2263,16 @@ def build_dashboard_payload() -> dict[str, Any]:
 
     reference_closes: dict[str, float | None] = {}
     reference_date: str | None = None
+    reference_pending = False
     hl_prices: dict[str, dict[str, Any]] = {}
     usdt_krw: float | None = None
     fx_info: dict[str, Any] = {}
+
+    cached_ref = peek_reference_closes(tickers) if gap_active else None
+    if cached_ref:
+        reference_closes, reference_date = cached_ref
+    elif gap_active and not include_reference:
+        reference_pending = True
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures: dict[str, Any] = {
@@ -2235,7 +2280,7 @@ def build_dashboard_payload() -> dict[str, Any]:
             "usdt": pool.submit(fetch_bithumb_usdt_krw),
             "fx": pool.submit(fetch_broker_fx_info),
         }
-        if gap_active:
+        if gap_active and include_reference and not cached_ref:
             futures["ref"] = pool.submit(get_reference_closes, tickers)
 
         for name, fut in futures.items():
@@ -2298,7 +2343,7 @@ def build_dashboard_payload() -> dict[str, Any]:
         if liq:
             row.update(liq)
 
-        if gap_active:
+        if gap_active and not reference_pending:
             reference_close = reference_closes.get(ticker)
             gap_pct: float | None = None
             if reference_close and hl_price and reference_close > 0:
@@ -2335,20 +2380,24 @@ def build_dashboard_payload() -> dict[str, Any]:
 
         rows.append(row)
 
-    rows = sort_rows(rows, gap_active)
-    if gap_active and reference_date and not gap_preview:
+    rows = sort_rows(rows, gap_active and not reference_pending)
+    if gap_active and reference_date and not gap_preview and not reference_pending:
         log_gap_history(rows, reference_date, usdt_krw, broker_fx)
 
     earnings_tags = dict(_earnings_snapshot) if _earnings_snapshot else {}
     macro_events = get_macro_events_upcoming(14)
     apply_earnings_tags_to_rows(rows, earnings_tags)
 
-    sector_heatmap = compute_sector_heatmap(rows) if gap_active else []
-    weekend_summary = build_weekend_summary(rows, sector_heatmap) if gap_active else None
-    trust_rankings = build_trust_rankings(rows) if gap_active else {"trusted": [], "caution": []}
-    gap_accuracy = get_gap_accuracy_report() if gap_active else None
+    sector_heatmap = compute_sector_heatmap(rows) if gap_active and not reference_pending else []
+    weekend_summary = (
+        build_weekend_summary(rows, sector_heatmap) if gap_active and not reference_pending else None
+    )
+    trust_rankings = (
+        build_trust_rankings(rows) if gap_active and not reference_pending else {"trusted": [], "caution": []}
+    )
+    gap_accuracy = None
 
-    if gap_active and not gap_preview:
+    if gap_active and not gap_preview and not reference_pending:
         maybe_send_telegram_alerts(rows, gap_active)
 
     now_et = to_et()
@@ -2364,6 +2413,7 @@ def build_dashboard_payload() -> dict[str, Any]:
         "updated_at_et": meta_times["updated_at_et"],
         "updated_at_kst": meta_times["updated_at_kst"],
         "reference_date": reference_date if gap_active else None,
+        "reference_pending": reference_pending,
         "gap_active": gap_active,
         "gap_preview": gap_preview,
         "gap_window": get_gap_window_label(),
@@ -2511,6 +2561,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .badge.normal { background: rgba(110,118,129,0.15); color: var(--gray); border: 1px solid rgba(110,118,129,0.35); }
     .hint { color: var(--muted); font-size: 0.78rem; margin-top: 0.25rem; }
     .na { color: var(--muted); font-style: italic; }
+    .na.pending { opacity: 0.65; }
     footer { margin-top: 1.5rem; color: var(--muted); font-size: 0.8rem; text-align: center; }
     .pulse { animation: pulse 1s ease; }
     @keyframes pulse { 0% { opacity: 0.5; } 100% { opacity: 1; } }
@@ -2699,9 +2750,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       backtestData: null,
       backtestParams: { strategy: "long_oversold", threshold: 2, exit_mode: "monday_close" },
       earningsLoading: false,
+      gapLoading: false,
+      accuracyLoading: false,
     };
     let priceChart = null;
     let timelapseChart = null;
+    let gapPollTimer = null;
 
     function savePins() { localStorage.setItem(PINS_KEY, JSON.stringify(state.pins)); }
 
@@ -3092,7 +3146,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     function renderMeta(d) {
       const items = [];
-      if (d.gap_active) items.push(`<span>기준 종가일: ${esc(d.reference_date)}</span>`);
+      if (d.gap_active) {
+        items.push(`<span>기준 종가일: ${d.reference_date ? esc(d.reference_date) : "불러오는 중…"}</span>`);
+      }
       if (state.timeMode === "kst") {
         items.push(`<span id="refresh-time">갱신: ${esc(d.updated_at_kst)} (KST)</span>`);
       } else {
@@ -3126,6 +3182,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         return;
       }
       let html = "";
+      if (d.reference_pending) {
+        html += `<div class="info-banner" style="margin-bottom:0.75rem">⏳ 본장 마감·괴리율 계산 중… (HL·환율은 이미 표시됨)</div>`;
+      }
       if (d.gap_preview) {
         html += `<div class="preview-banner">🔒 <strong>본인 미리보기</strong> — 실제 주말이 아니며 다른 사람에게는 보이지 않습니다. 히스토리 CSV에도 기록되지 않습니다. <a href="/preview/exit">미리보기 종료</a></div>`;
       }
@@ -3227,19 +3286,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function dataRowHtml(r, gapOn) {
+      const pending = state.data?.reference_pending === true;
+      const pend = '<span class="na pending">…</span>';
       if (gapOn) {
         const krwGap = r.krw_gap_pct != null ? fmtGap(r.krw_gap_pct) : null;
         const krwSub = r.krw_price_component_pct != null && r.usdt_vs_broker_pct != null
           ? `<div class="sub">주가 ${r.krw_price_component_pct >= 0 ? "+" : ""}${r.krw_price_component_pct.toFixed(2)}% · USDT ${r.usdt_vs_broker_pct >= 0 ? "+" : ""}${r.usdt_vs_broker_pct.toFixed(2)}%</div>` : "";
         return `<tr class="row-selectable${state.selectedTicker === r.ticker ? " row-selected" : ""}" data-ticker="${esc(r.ticker)}">
           <td>${tickerCellHtml(r)}</td>
-          <td class="num">${r.reference_close != null ? fmtUsd(r.reference_close) + (r.reference_close_krw ? `<div class="sub">${fmtKrw(r.reference_close_krw)}</div>` : "") : '<span class="na">N/A</span>'}</td>
+          <td class="num">${r.reference_close != null ? fmtUsd(r.reference_close) + (r.reference_close_krw ? `<div class="sub">${fmtKrw(r.reference_close_krw)}</div>` : "") : (pending ? pend : '<span class="na">N/A</span>')}</td>
           <td class="num">${r.hl_price != null ? fmtUsd(r.hl_price) + (r.hl_price_krw ? `<div class="sub">${fmtKrw(r.hl_price_krw)}</div>` : "") + (r.hl_asset ? `<div class="sub">${esc(r.hl_asset)}</div>` : "") : '<span class="na">N/A</span>'}</td>
-          <td class="num">${r.gap_pct != null ? `<span class="gap ${esc(r.gap_class)}">${fmtGap(r.gap_pct)}</span>` : '<span class="na">—</span>'}</td>
-          <td class="num">${krwGap ? `<span class="gap ${esc(r.krw_gap_class || r.gap_class)}">${krwGap}</span>${krwSub}` : '<span class="na">—</span>'}</td>
-          <td class="num">${r.trust_score != null ? `<span class="trust-badge ${esc(r.trust_class || "")}">${r.trust_score}</span>` : '<span class="na">—</span>'}</td>
-          <td>${r.diagnosis ? `<span class="badge ${esc(r.badge_class)}">${esc(r.diagnosis)}</span>` : '<span class="na">—</span>'}</td>
-          <td>${r.monday_hint ? `<span class="hint">${esc(r.monday_hint)}</span>` : '<span class="na">—</span>'}</td>
+          <td class="num">${r.gap_pct != null ? `<span class="gap ${esc(r.gap_class)}">${fmtGap(r.gap_pct)}</span>` : (pending ? pend : '<span class="na">—</span>')}</td>
+          <td class="num">${krwGap ? `<span class="gap ${esc(r.krw_gap_class || r.gap_class)}">${krwGap}</span>${krwSub}` : (pending ? pend : '<span class="na">—</span>')}</td>
+          <td class="num">${r.trust_score != null ? `<span class="trust-badge ${esc(r.trust_class || "")}">${r.trust_score}</span>` : (pending ? pend : '<span class="na">—</span>')}</td>
+          <td>${r.diagnosis ? `<span class="badge ${esc(r.badge_class)}">${esc(r.diagnosis)}</span>` : (pending ? pend : '<span class="na">—</span>')}</td>
+          <td>${r.monday_hint ? `<span class="hint">${esc(r.monday_hint)}</span>` : (pending ? pend : '<span class="na">—</span>')}</td>
         </tr>`;
       }
       return `<tr class="row-selectable${state.selectedTicker === r.ticker ? " row-selected" : ""}" data-ticker="${esc(r.ticker)}">
@@ -3311,7 +3372,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       destroyChart();
 
       if (d.loading) {
-        tbody.innerHTML = `<tr class="empty-row"><td colspan="${cols}">데이터 불러오는 중… (HL·환율·본장 마감)</td></tr>`;
+        tbody.innerHTML = `<tr class="empty-row"><td colspan="${cols}">데이터 불러오는 중… (HL·환율)</td></tr>`;
         updateFilterCount(0, 0);
         return;
       }
@@ -3606,6 +3667,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.body.classList.toggle("gap-mode", d.gap_active === true);
       const gapOn = d.gap_active === true;
       if (gapOn && state.sortKey === "hl_price_krw") state.sortKey = "gap_pct";
+      if (gapOn && d.reference_pending && ["gap_pct", "krw_gap_pct", "reference_close", "trust_score"].includes(state.sortKey)) {
+        state.sortKey = "hl_price";
+      }
       if (!gapOn && (state.sortKey === "krw_gap_pct" || state.sortKey === "gap_pct")) state.sortKey = "hl_price";
       renderMeta(d);
       renderBanner(d);
@@ -3620,6 +3684,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       checkBrowserAlerts(d);
       if (animate) document.getElementById("refresh-time")?.classList.add("pulse");
       loadEarningsTagsAsync();
+      if (d.gap_active && !d.reference_pending) loadAccuracyAsync();
     }
 
     function syncEarningsFromRows(d) {
@@ -3635,6 +3700,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
       }
       d.earnings_tags = tags;
+    }
+
+    async function loadAccuracyAsync() {
+      if (!state.data?.gap_active || state.data.gap_accuracy || state.accuracyLoading) return;
+      state.accuracyLoading = true;
+      try {
+        const res = await fetch("/api/accuracy");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const acc = await res.json();
+        if (!state.data) return;
+        state.data.gap_accuracy = acc;
+        renderAccuracyPanel(state.data);
+      } catch (e) {
+        console.warn("적중률 로드 실패:", e);
+      } finally {
+        state.accuracyLoading = false;
+      }
     }
 
     async function loadEarningsTagsAsync() {
@@ -3744,18 +3826,57 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     syncAlertPanel();
     document.getElementById("btn-alert").classList.toggle("active", getAlertConfig().enabled);
 
+    async function fetchDashboard(phase) {
+      const res = await fetch("/api/data?phase=" + phase);
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    }
+
+    function scheduleGapPoll(ms = 2500) {
+      clearTimeout(gapPollTimer);
+      gapPollTimer = setTimeout(loadGapPhase, ms);
+    }
+
+    async function loadGapPhase() {
+      if (state.gapLoading || !state.data?.reference_pending) return;
+      state.gapLoading = true;
+      renderBanner(state.data);
+      try {
+        const full = await fetchDashboard("full");
+        if (!state.data) return;
+        await renderAll(full, true);
+        if (full.reference_pending) scheduleGapPoll();
+      } catch (e) {
+        console.warn("괴리율 로드 실패:", e);
+        scheduleGapPoll(5000);
+      } finally {
+        state.gapLoading = false;
+        if (state.data) renderBanner(state.data);
+      }
+    }
+
+    async function initialLoad() {
+      try {
+        const core = await fetchDashboard("core");
+        await renderAll(core, false);
+        if (core.reference_pending) loadGapPhase();
+      } catch (e) {
+        document.getElementById("banner").innerHTML = `<div class="error-banner">데이터 갱신 실패: ${esc(e.message)}</div>`;
+      }
+    }
+
     async function refresh() {
       try {
-        const res = await fetch("/api/data");
-        const data = await res.json();
-        renderAll(data, true);
+        const data = await fetchDashboard("full");
+        await renderAll(data, true);
+        if (data.reference_pending) scheduleGapPoll();
       } catch (e) {
         document.getElementById("banner").innerHTML = `<div class="error-banner">데이터 갱신 실패: ${esc(e.message)}</div>`;
       }
     }
 
     renderAll(__INITIAL__, false);
-    if (__INITIAL__.loading) refresh();
+    if (__INITIAL__.loading) initialLoad();
     setInterval(refresh, 60000);
   </script>
 </body>
@@ -3776,7 +3897,9 @@ def index():
 
 @app.route("/api/data")
 def api_data():
-    payload = build_dashboard_payload()
+    phase = (request.args.get("phase") or "full").strip().lower()
+    include_reference = phase != "core"
+    payload = build_dashboard_payload(include_reference=include_reference)
     attach_earnings_to_payload(payload)
     return jsonify(payload)
 
@@ -4005,18 +4128,26 @@ def health():
     })
 
 
+def _schedule_earnings_warm(delay_seconds: int = 180) -> None:
+    def _run() -> None:
+        time.sleep(delay_seconds)
+        warm_earnings_cache()
+
+    Thread(target=_run, daemon=True).start()
+
+
 load_env_file()
 load_config()
 
 if __name__ == "__main__":
     load_env_file()
     load_config()
-    Thread(target=warm_earnings_cache, daemon=True).start()
+    _schedule_earnings_warm()
     debug = os.getenv("FLASK_DEBUG", "1") == "1"
     preferred = int(os.getenv("PORT", "5001"))
     port = pick_listen_port(preferred)
-    logger.info("Market24 %s → http://127.0.0.1:%s (실적 태그 백그라운드 로딩)", APP_BUILD, port)
+    logger.info("Market24 %s → http://127.0.0.1:%s (실적 태그 3분 후 백그라운드)", APP_BUILD, port)
     app.run(host="0.0.0.0", port=port, debug=debug, threaded=True)
 else:
     if not is_vercel_runtime():
-        Thread(target=warm_earnings_cache, daemon=True).start()
+        _schedule_earnings_warm()
