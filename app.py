@@ -29,7 +29,7 @@ import yfinance as yf
 from flask import Flask, Response, jsonify, redirect, render_template_string, request
 
 GAP_PREVIEW_COOKIE = "m24_gap_pv"
-APP_BUILD = "holiday-gap-v1"
+APP_BUILD = "ref-ah-v1"
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -287,6 +287,22 @@ def is_nasdaq_trading_day(day: date) -> bool:
 def is_nasdaq_holiday(day: date) -> bool:
     """평일이지만 NASDAQ 휴장인 날."""
     return day.weekday() < 5 and not is_nasdaq_trading_day(day)
+
+
+def get_reference_trading_day(now: datetime | None = None) -> date:
+    """
+    괴리율 기준일: 현재 시각 기준 직전으로 완전히 끝난 거래일(애프터마켓 20:00 ET 포함).
+    주말·휴장일·월요일 장전 모두 직전 거래일(금요일 휴장 시 목요일 등)을 반환.
+    """
+    now_et = to_et(now)
+    d = now_et.date()
+    for _ in range(20):
+        if is_nasdaq_trading_day(d):
+            session_end = datetime.combine(d, AFTER_HOURS_CLOSE, tzinfo=US_EASTERN)
+            if now_et >= session_end:
+                return d
+        d -= timedelta(days=1)
+    return (now_et.date() - timedelta(days=1))
 
 
 def load_env_file() -> None:
@@ -1843,65 +1859,102 @@ def get_kst_timeline_info(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
-def _fetch_reference_closes_raw(tickers: list[str]) -> tuple[dict[str, float | None], str]:
-    """금요일 본장 종가 (금요일 휴장 시 직전 거래일로 대체)."""
+def _afterhours_close_from_intraday(series: pd.Series) -> float | None:
+    if series is None or series.empty:
+        return None
+    s = series.dropna().sort_index()
+    if s.empty:
+        return None
+    idx = s.index
+    if idx.tz is None:
+        idx = idx.tz_localize(US_EASTERN)
+    else:
+        idx = idx.tz_convert(US_EASTERN)
+    s = pd.Series(s.values, index=idx)
+    ah = s[(s.index.time >= REGULAR_SESSION_CLOSE) & (s.index.time <= AFTER_HOURS_CLOSE)]
+    if not ah.empty:
+        return float(ah.iloc[-1])
+    reg = s[(s.index.time >= REGULAR_SESSION_OPEN) & (s.index.time < REGULAR_SESSION_CLOSE)]
+    if not reg.empty:
+        return float(reg.iloc[-1])
+    return float(s.iloc[-1])
+
+
+def _fetch_reference_closes_raw(
+    tickers: list[str], ref_day: date
+) -> tuple[dict[str, float | None], str]:
+    """직전 거래일 애프터마켓(ET 16:00~20:00) 마감가. 실패 시 정규장 종가."""
     if not tickers:
         return {}, "—"
 
-    df = yf.download(
-        tickers,
-        period="15d",
-        group_by="ticker",
-        auto_adjust=True,
-        progress=False,
-        threads=True,
-    )
-
+    end = ref_day + timedelta(days=1)
     closes: dict[str, float | None] = {t: None for t in tickers}
-    ref_dates: list[pd.Timestamp] = []
-    any_fallback = False
+    missing: list[str] = list(tickers)
 
-    if isinstance(df.columns, pd.MultiIndex):
-        for ticker in tickers:
-            if ticker not in df.columns.get_level_values(0):
-                continue
-            series = df[ticker]["Close"].dropna()
-            if series.empty:
-                continue
-            fridays = series[series.index.dayofweek == 4]
-            if not fridays.empty:
-                closes[ticker] = float(fridays.iloc[-1])
-                ref_dates.append(fridays.index[-1])
-            else:
-                closes[ticker] = float(series.iloc[-1])
-                ref_dates.append(series.index[-1])
-                any_fallback = True
-    else:
-        series = df["Close"].dropna()
-        if not series.empty:
-            fridays = series[series.index.dayofweek == 4]
-            if not fridays.empty:
-                closes[tickers[0]] = float(fridays.iloc[-1])
-                ref_dates.append(fridays.index[-1])
-            else:
-                closes[tickers[0]] = float(series.iloc[-1])
-                ref_dates.append(series.index[-1])
-                any_fallback = True
+    try:
+        df = yf.download(
+            tickers,
+            start=ref_day.isoformat(),
+            end=end.isoformat(),
+            interval="5m",
+            prepost=True,
+            group_by="ticker",
+            auto_adjust=True,
+            progress=False,
+            threads=True,
+        )
+        if isinstance(df.columns, pd.MultiIndex):
+            for ticker in tickers:
+                if ticker not in df.columns.get_level_values(0):
+                    continue
+                px = _afterhours_close_from_intraday(df[ticker]["Close"])
+                if px is not None:
+                    closes[ticker] = px
+                    missing = [t for t in missing if t != ticker]
+        elif len(tickers) == 1:
+            px = _afterhours_close_from_intraday(df["Close"])
+            if px is not None:
+                closes[tickers[0]] = px
+                missing = []
+    except Exception as exc:
+        logger.warning("intraday reference fetch failed: %s", exc)
 
-    if ref_dates:
-        latest = max(ref_dates)
-        if latest.dayofweek == 4 and not any_fallback:
-            label = f"{latest.strftime('%Y-%m-%d (%a)')} · 금요일 본장 마감"
-        else:
-            label = f"{latest.strftime('%Y-%m-%d (%a)')} · 금요일 휴장 → 최근 거래일"
-    else:
-        label = "—"
+    if missing:
+        try:
+            daily = yf.download(
+                missing,
+                start=ref_day.isoformat(),
+                end=end.isoformat(),
+                group_by="ticker",
+                auto_adjust=True,
+                progress=False,
+                threads=True,
+            )
+            if isinstance(daily.columns, pd.MultiIndex):
+                for ticker in missing:
+                    if ticker not in daily.columns.get_level_values(0):
+                        continue
+                    series = daily[ticker]["Close"].dropna()
+                    if not series.empty:
+                        closes[ticker] = float(series.iloc[-1])
+            elif len(missing) == 1 and not daily.empty:
+                series = daily["Close"].dropna()
+                if not series.empty:
+                    closes[missing[0]] = float(series.iloc[-1])
+        except Exception as exc:
+            logger.warning("daily reference fallback failed: %s", exc)
+
+    weekday_kr = ("월", "화", "수", "목", "금", "토", "일")[ref_day.weekday()]
+    label = f"{ref_day.strftime('%Y-%m-%d')} ({weekday_kr}) · 애프터마켓 마감"
     return closes, label
 
 
-def get_reference_closes(tickers: list[str]) -> tuple[dict[str, float | None], str]:
-    key = "yfinance:" + ",".join(sorted(tickers))
-    return _cache.get_or_set(key, lambda: _fetch_reference_closes_raw(tickers))
+def get_reference_closes(
+    tickers: list[str], now: datetime | None = None
+) -> tuple[dict[str, float | None], str]:
+    ref_day = get_reference_trading_day(now)
+    key = f"yfinance:ref:{ref_day.isoformat()}:" + ",".join(sorted(tickers))
+    return _cache.get_or_set(key, lambda: _fetch_reference_closes_raw(tickers, ref_day))
 
 
 def diagnose_gap(gap_pct: float | None) -> tuple[str, str, str]:
@@ -3040,7 +3093,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       items.push(`<span>종목 ${d.ticker_count ?? d.rows.length}개 (Hyperliquid xyz)</span>`);
       document.getElementById("meta").innerHTML = items.join("");
       document.getElementById("subtitle").innerHTML = d.gap_active
-        ? `금요일 본장 마감가(환율 원화)와 Hyperliquid 실시간가(빗썸 USDT 원화)를 비교합니다.<br><strong>실질괴리(KRW)</strong> = 본장(환율) vs HL(USDT) 환율 차이를 반영한 괴리입니다.<br><strong>${esc(d.gap_window)}</strong>에만 표시됩니다.`
+        ? `직전 거래일 애프터마켓 마감가(환율 원화)와 Hyperliquid 실시간가(빗썸 USDT 원화)를 비교합니다.<br><strong>실질괴리(KRW)</strong> = 본장(환율) vs HL(USDT) 환율 차이를 반영한 괴리입니다.<br><strong>${esc(d.gap_window)}</strong>에만 표시됩니다.`
         : `현재 <strong>거래일</strong>입니다. Hyperliquid 실시간가 + 환율·빗썸 USDT만 표시합니다.<br>본장 마감가·괴리율은 주말·미국 휴장일에 제공됩니다.`;
     }
 
@@ -3103,7 +3156,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (gapActive) {
         document.getElementById("thead").innerHTML = `<tr>
           <th>종목</th>
-          <th class="sortable num" data-key="reference_close" style="text-align:right">본장 마감가</th>
+          <th class="sortable num" data-key="reference_close" style="text-align:right">본장 마감가 (AH)</th>
           <th class="sortable num" data-key="hl_price" style="text-align:right">실시간가</th>
           <th class="sortable num" data-key="gap_pct" style="text-align:right">괴리(USD) ▼</th>
           <th class="sortable num" data-key="krw_gap_pct" style="text-align:right">실질괴리(KRW)</th>
@@ -3403,7 +3456,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       if (d.gap_active && d.reference_close != null && !d.partial) {
         datasets.push({
-          label: "금요일 본장 마감",
+          label: "본장 마감 (애프터마켓)",
           data: labels.map((_, i) => (i < (d.labels || []).length ? d.reference_close : null)),
           borderColor: "#8b949e",
           borderDash: [6, 4],
@@ -3441,7 +3494,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const stats = [];
       if ((d.closes || []).length) stats.push(`최근 종가 $${d.closes[d.closes.length - 1].toFixed(2)}`);
       if (d.hl_price != null) stats.push(`HL $${d.hl_price.toFixed(2)}`);
-      if (d.reference_close != null) stats.push(`금요일 마감 $${d.reference_close.toFixed(2)}`);
+      if (d.reference_close != null) stats.push(`본장 마감 $${d.reference_close.toFixed(2)}`);
       if (d.gap_active && d.reference_close && d.hl_price) {
         const gap = ((d.hl_price - d.reference_close) / d.reference_close * 100).toFixed(2);
         stats.push(`괴리율 ${gap >= 0 ? "+" : ""}${gap}%`);
