@@ -29,7 +29,7 @@ import yfinance as yf
 from flask import Flask, Response, jsonify, redirect, render_template_string, request
 
 GAP_PREVIEW_COOKIE = "m24_gap_pv"
-APP_BUILD = "naver-fx-v1"
+APP_BUILD = "holiday-gap-v1"
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -241,6 +241,54 @@ def is_us_day_session(now_et: datetime) -> bool:
     return REGULAR_SESSION_OPEN <= t < REGULAR_SESSION_CLOSE
 
 
+_nasdaq_calendar: Any = None
+_nasdaq_calendar_failed = False
+
+
+def _get_nasdaq_calendar() -> Any | None:
+    global _nasdaq_calendar, _nasdaq_calendar_failed
+    if _nasdaq_calendar_failed:
+        return None
+    if _nasdaq_calendar is not None:
+        return _nasdaq_calendar
+    try:
+        import pandas_market_calendars as mcal
+
+        _nasdaq_calendar = mcal.get_calendar("NASDAQ")
+        return _nasdaq_calendar
+    except Exception as exc:
+        logger.warning("NASDAQ calendar unavailable: %s", exc)
+        _nasdaq_calendar_failed = True
+        return None
+
+
+def is_nasdaq_trading_day(day: date) -> bool:
+    """NASDAQ 정규 거래일 여부 (주말·공휴일 False)."""
+    if day.weekday() >= 5:
+        return False
+    cache_key = f"nasdaq_trade:{day.isoformat()}"
+    cached = _cache.get_if_fresh(cache_key)
+    if cached is not None:
+        return bool(cached)
+    cal = _get_nasdaq_calendar()
+    if cal is None:
+        return True
+    try:
+        sched = cal.schedule(start_date=pd.Timestamp(day), end_date=pd.Timestamp(day))
+        trading = not sched.empty
+    except Exception as exc:
+        logger.warning("NASDAQ schedule lookup failed for %s: %s", day, exc)
+        return True
+    with _cache._lock:
+        _cache._store[cache_key] = (time.monotonic(), trading)
+    return trading
+
+
+def is_nasdaq_holiday(day: date) -> bool:
+    """평일이지만 NASDAQ 휴장인 날."""
+    return day.weekday() < 5 and not is_nasdaq_trading_day(day)
+
+
 def load_env_file() -> None:
     path = BASE_DIR / ".env"
     if not path.exists():
@@ -287,16 +335,16 @@ def resolve_gap_mode(now: datetime | None = None) -> tuple[bool, bool]:
 
 def is_gap_display_window(now: datetime | None = None) -> bool:
     """
-    괴리율·본장 마감가 표시 조건 (둘 다 충족해야 함):
+    괴리율·본장 마감가 표시 조건:
 
-    [US ET] 금요일 20:00(애프터마켓 마감) ~ 월요일 09:30(데이장 시작) 전
-            단, 화~목·금 20:00 전·월 09:30 이후·주간거래(09:30~16:00) 제외
-
-    [KST]  한국 시간 토·일만 표시 (월~금 KST는 평일 → 무조건 미표시)
-            토요일 09:00~ (금요일 US 애프터마켓 마감 이후)
+    1) NASDAQ 휴장일(공휴일) → ET/KST 무관 종일 표시
+    2) 주말 장외: 금 ET 20:00 ~ 월 ET 09:30 (KST 토 09:00~ 일요일 종일)
     """
     now_et = to_et(now)
     now_kst = now_et.astimezone(KOREA)
+
+    if is_nasdaq_holiday(now_et.date()):
+        return True
 
     # 평일 주간거래(ET) 중에는 절대 표시 안 함
     if is_us_day_session(now_et):
@@ -338,7 +386,8 @@ def is_gap_display_window(now: datetime | None = None) -> bool:
 def get_gap_window_label() -> str:
     return (
         "금요일 US 애프터마켓 마감(ET 20:00 / KST 토 09:00) ~ "
-        "일요일 24:00 KST (월요일 US 데이장 ET 09:30 시작 전)"
+        "일요일 24:00 KST (월요일 US 데이장 ET 09:30 시작 전), "
+        "또는 NASDAQ 휴장일(공휴일) 종일"
     )
 
 
@@ -350,6 +399,8 @@ def get_market_status_label(gap_active: bool, preview: bool = False) -> str:
     if preview:
         return "상태: 괴리율 미리보기 (본인 테스트)"
     if gap_active:
+        if is_nasdaq_holiday(to_et().date()):
+            return "상태: 괴리율 모드 (미국 휴장일)"
         return "상태: 괴리율 모드 (주말·장외)"
     return "상태: 평일 — Hyperliquid 실시간"
 
@@ -1746,7 +1797,9 @@ def get_kst_timeline_info(now: datetime | None = None) -> dict[str, Any]:
     ]
 
     phase = "주말 장외"
-    if now_kst.weekday() == 5:
+    if is_nasdaq_holiday(now_et.date()):
+        phase = "미국 휴장일"
+    elif now_kst.weekday() == 5:
         phase = "토요일 (KST)"
     elif now_kst.weekday() == 6:
         phase = "일요일 (KST)"
@@ -2988,7 +3041,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById("meta").innerHTML = items.join("");
       document.getElementById("subtitle").innerHTML = d.gap_active
         ? `금요일 본장 마감가(환율 원화)와 Hyperliquid 실시간가(빗썸 USDT 원화)를 비교합니다.<br><strong>실질괴리(KRW)</strong> = 본장(환율) vs HL(USDT) 환율 차이를 반영한 괴리입니다.<br><strong>${esc(d.gap_window)}</strong>에만 표시됩니다.`
-        : `현재 <strong>평일</strong>입니다. Hyperliquid 실시간가 + 환율·빗썸 USDT만 표시합니다.<br>본장 마감가·괴리율은 주말 장외 구간에만 제공됩니다.`;
+        : `현재 <strong>거래일</strong>입니다. Hyperliquid 실시간가 + 환율·빗썸 USDT만 표시합니다.<br>본장 마감가·괴리율은 주말·미국 휴장일에 제공됩니다.`;
     }
 
     function renderBanner(d) {
@@ -3028,7 +3081,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <div class="legend-item">괴리율 큰 순 · ⇄ 비교(3) · 히트맵 섹터 필터 · HL ↗</div>
         </div>`;
       } else {
-        html += `<div class="info-banner">현재 <strong>평일</strong>입니다. 본장 마감가·괴리율·시장 진단은 <strong>표시하지 않습니다</strong>.<br>표시 구간: ${esc(d.gap_window)}</div>`;
+        html += `<div class="info-banner">현재 <strong>거래일</strong>입니다. 본장 마감가·괴리율·시장 진단은 <strong>표시하지 않습니다</strong>.<br>표시 구간: ${esc(d.gap_window)}</div>`;
       }
       el.innerHTML = html;
     }
