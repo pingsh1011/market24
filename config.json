@@ -1,0 +1,9 @@
+{
+  "cache_ttl_seconds": 45,
+  "history_log_interval_minutes": 60,
+  "watchlist_mode": "hyperliquid_all",
+  "include_tickers": [],
+  "exclude_tickers": [],
+  "watchlist": [],
+  "macro_events": []
+}
