@@ -48,6 +48,7 @@ DATA_DIR = Path("/tmp/market24/data") if is_vercel_runtime() else BASE_DIR / "da
 HISTORY_PATH = DATA_DIR / "gap_history.csv"
 
 HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
+HYPERLIQUID_JOIN_URL = "https://app.hyperliquid.xyz/join/RICHCHILD"
 BITHUMB_USDT_URL = "https://api.bithumb.com/public/ticker/USDT_KRW"
 NAVER_FX_URL = (
     "https://api.stock.naver.com/marketindex/exchange/FX_USDKRW/prices"
@@ -2142,10 +2143,7 @@ def log_gap_history(
 
 
 def hyperliquid_trade_url(hl_asset: str | None, ticker: str) -> str:
-    asset = (hl_asset or ticker).strip()
-    if ":" not in asset.upper():
-        asset = f"xyz:{ticker.upper()}"
-    return f"https://app.hyperliquid.xyz/trade/{asset}"
+    return HYPERLIQUID_JOIN_URL
 
 
 def build_weekend_summary(
@@ -3131,7 +3129,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <div class="legend-item"><span class="dot red"></span> +2% 이상 — 거품(주의)</div>
           <div class="legend-item"><span class="dot green"></span> −2% 이하 — 과매도(기회)</div>
           <div class="legend-item"><span class="dot gray"></span> 그 외 — 정상</div>
-          <div class="legend-item">괴리율 큰 순 · ⇄ 비교(3) · 히트맵 섹터 필터 · HL ↗</div>
+          <div class="legend-item">괴리율 큰 순 · ⇄ 비교(3) · 히트맵 섹터 필터 · 거래하기</div>
         </div>`;
       } else {
         html += `<div class="info-banner">현재 <strong>거래일</strong>입니다. 본장 마감가·괴리율·시장 진단은 <strong>표시하지 않습니다</strong>.<br>표시 구간: ${esc(d.gap_window)}</div>`;
@@ -3197,7 +3195,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ? `<span class="earn-badge ${esc(r.earnings_tag_class || "earn-amc")}" title="${esc(r.earnings_note || "")}">${esc(r.earnings_tag)}</span>` : "";
       const sector = r.sector ? `<div class="sector-tag">${esc(r.sector)}</div>` : "";
       const hlLink = r.hl_url
-        ? `<a class="hl-link" href="${esc(r.hl_url)}" target="_blank" rel="noopener noreferrer" title="Hyperliquid에서 보기" onclick="event.stopPropagation()">HL ↗</a>` : "";
+        ? `<a class="hl-link" href="${esc(r.hl_url)}" target="_blank" rel="noopener noreferrer" title="Hyperliquid에서 거래하기" onclick="event.stopPropagation()">거래하기</a>` : "";
       const cmpBtn = `<button type="button" class="cmp-btn${compared ? " active" : ""}" data-cmp="${esc(r.ticker)}" title="비교 (최대 3)">⇄</button>`;
       return `<button type="button" class="pin-btn${pinned ? " pinned" : ""}" data-pin="${esc(r.ticker)}" title="관심종목">${pinned ? "★" : "☆"}</button>
         <div class="ticker" style="display:inline">${esc(r.ticker)}${earn}${hlLink}${cmpBtn}</div>
