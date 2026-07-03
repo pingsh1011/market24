@@ -29,7 +29,7 @@ import yfinance as yf
 from flask import Flask, Response, jsonify, redirect, render_template_string, request
 
 GAP_PREVIEW_COOKIE = "m24_gap_pv"
-APP_BUILD = "ref-ah-v1"
+APP_BUILD = "perf-v1"
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -170,6 +170,7 @@ class TTLCache:
 _config: dict[str, Any] = {}
 _cache = TTLCache(int(os.getenv("CACHE_TTL_SECONDS", "45")))
 _earnings_bulk_cache = TTLCache(6 * 3600)
+_ref_close_cache = TTLCache(int(os.getenv("REF_CACHE_TTL_SECONDS", "3600")))
 _history_logged: set[str] = set()
 _history_lock = Lock()
 _telegram_sent: set[str] = set()
@@ -1337,24 +1338,13 @@ def apply_earnings_tags_to_rows(
 
 
 def attach_earnings_to_payload(payload: dict[str, Any]) -> None:
-    """실적 태그를 payload·rows에 강제 반영 (캐시 워밍 후)."""
-    global _earnings_snapshot
+    """실적 태그는 캐시/비동기 API만 사용 (요청마다 yfinance 조회하지 않음)."""
     rows = payload.get("rows") or []
-    if not rows:
-        return
-    gap_active = payload.get("gap_active")
-    ref = payload.get("reference_date") if gap_active else None
-    tags = _earnings_snapshot
-    if not tags:
-        try:
-            tags = get_earnings_tags_bulk([r["ticker"] for r in rows], ref)
-        except Exception as exc:
-            logger.warning("실적 태그 attach 실패: %s", exc)
-            tags = {}
+    tags = dict(_earnings_snapshot) if _earnings_snapshot else {}
     if tags:
-        payload["earnings_tags"] = dict(tags)
-        payload["earnings_pending"] = False
+        payload["earnings_tags"] = tags
         apply_earnings_tags_to_rows(rows, tags)
+    payload["earnings_pending"] = not bool(tags)
 
 
 def is_port_available(port: int) -> bool:
@@ -1897,7 +1887,7 @@ def _fetch_reference_closes_raw(
             tickers,
             start=ref_day.isoformat(),
             end=end.isoformat(),
-            interval="5m",
+            interval="1h",
             prepost=True,
             group_by="ticker",
             auto_adjust=True,
@@ -1955,7 +1945,44 @@ def get_reference_closes(
 ) -> tuple[dict[str, float | None], str]:
     ref_day = get_reference_trading_day(now)
     key = f"yfinance:ref:{ref_day.isoformat()}:" + ",".join(sorted(tickers))
-    return _cache.get_or_set(key, lambda: _fetch_reference_closes_raw(tickers, ref_day))
+    return _ref_close_cache.get_or_set(key, lambda: _fetch_reference_closes_raw(tickers, ref_day))
+
+
+def build_shell_payload() -> dict[str, Any]:
+    """첫 HTML 응답용 — 무거운 API 호출 없이 즉시 반환."""
+    gap_active, gap_preview = resolve_gap_mode()
+    now_et = to_et()
+    now_kst = datetime.now(KOREA)
+    return {
+        "loading": True,
+        "updated_at": datetime.now().isoformat(),
+        "updated_at_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
+        "updated_at_kst": now_kst.strftime("%Y-%m-%d %H:%M KST"),
+        "reference_date": None,
+        "gap_active": gap_active,
+        "gap_preview": gap_preview,
+        "gap_window": get_gap_window_label(),
+        "market_status": get_market_status_label(gap_active, gap_preview),
+        "usdt_krw": None,
+        "broker_fx": None,
+        "error": None,
+        "ticker_count": 0,
+        "rows": [],
+        "sector_heatmap": [],
+        "weekend_summary": None,
+        "trust_rankings": {"trusted": [], "caution": []},
+        "gap_accuracy": None,
+        "kst_timeline": get_kst_timeline_info(now_et),
+        "earnings_tags": dict(_earnings_snapshot) if _earnings_snapshot else {},
+        "macro_events": get_macro_events_upcoming(14),
+        "earnings_pending": not bool(_earnings_snapshot),
+        "features": {
+            "telegram_configured": telegram_configured(),
+            "public_api_key_required": bool(public_api_key()),
+            "pwa": True,
+            "backtest": True,
+        },
+    }
 
 
 def diagnose_gap(gap_pct: float | None) -> tuple[str, str, str]:
@@ -2196,43 +2223,49 @@ def build_dashboard_payload() -> dict[str, Any]:
     errors: list[str] = []
     gap_active, gap_preview = resolve_gap_mode()
 
-    reference_date: str | None = None
     reference_closes: dict[str, float | None] = {}
-    if gap_active:
-        try:
-            reference_closes, reference_date = get_reference_closes(tickers)
-        except Exception as exc:
-            logger.exception("yfinance 조회 실패")
-            reference_closes = {t: None for t in tickers}
-            errors.append(f"Yahoo Finance: {exc}")
-
-    try:
-        hl_prices = fetch_hyperliquid_prices()
-    except Exception as exc:
-        logger.exception("Hyperliquid 조회 실패")
-        hl_prices = {}
-        errors.append(f"Hyperliquid: {exc}")
-
+    reference_date: str | None = None
+    hl_prices: dict[str, dict[str, Any]] = {}
     usdt_krw: float | None = None
-    try:
-        usdt_krw = fetch_bithumb_usdt_krw()
-    except Exception as exc:
-        logger.exception("빗썸 USDT 조회 실패")
-        errors.append(f"빗썸 USDT: {exc}")
+    fx_info: dict[str, Any] = {}
 
-    broker_fx: float | None = None
-    broker_fx_source: str | None = None
-    broker_fx_date: str | None = None
-    spot_fx: float | None = None
-    try:
-        fx_info = fetch_broker_fx_info()
-        broker_fx = fx_info["broker_fx"]
-        broker_fx_source = fx_info.get("source")
-        broker_fx_date = fx_info.get("fx_date")
-        spot_fx = fx_info.get("spot_fx")
-    except Exception as exc:
-        logger.exception("네이버 환율 조회 실패")
-        errors.append(f"네이버 환율: {exc}")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures: dict[str, Any] = {
+            "hl": pool.submit(fetch_hyperliquid_prices),
+            "usdt": pool.submit(fetch_bithumb_usdt_krw),
+            "fx": pool.submit(fetch_broker_fx_info),
+        }
+        if gap_active:
+            futures["ref"] = pool.submit(get_reference_closes, tickers)
+
+        for name, fut in futures.items():
+            try:
+                result = fut.result(timeout=120)
+                if name == "ref":
+                    reference_closes, reference_date = result
+                elif name == "hl":
+                    hl_prices = result
+                elif name == "usdt":
+                    usdt_krw = result
+                elif name == "fx":
+                    fx_info = result
+            except Exception as exc:
+                logger.exception("%s 조회 실패", name)
+                if name == "ref":
+                    reference_closes = {t: None for t in tickers}
+                    errors.append(f"Yahoo Finance: {exc}")
+                elif name == "hl":
+                    hl_prices = {}
+                    errors.append(f"Hyperliquid: {exc}")
+                elif name == "usdt":
+                    errors.append(f"빗썸 USDT: {exc}")
+                elif name == "fx":
+                    errors.append(f"네이버 환율: {exc}")
+
+    broker_fx: float | None = fx_info.get("broker_fx") if fx_info else None
+    broker_fx_source: str | None = fx_info.get("source") if fx_info else None
+    broker_fx_date: str | None = fx_info.get("fx_date") if fx_info else None
+    spot_fx: float | None = fx_info.get("spot_fx") if fx_info else None
 
     liquidity_map = compute_liquidity_tiers(hl_prices, tickers) if hl_prices else {}
     usdt_baseline = get_weekend_usdt_baseline(reference_date) if gap_active and reference_date else None
@@ -2306,20 +2339,8 @@ def build_dashboard_payload() -> dict[str, Any]:
     if gap_active and reference_date and not gap_preview:
         log_gap_history(rows, reference_date, usdt_krw, broker_fx)
 
-    earnings_tags: dict[str, dict[str, Any]] = {}
+    earnings_tags = dict(_earnings_snapshot) if _earnings_snapshot else {}
     macro_events = get_macro_events_upcoming(14)
-    ref_for_earn = reference_date if gap_active else None
-    tickers = [r["ticker"] for r in rows]
-    try:
-        if gap_active and reference_date:
-            earnings_tags = get_earnings_tags_bulk(tickers, ref_for_earn)
-        elif _earnings_snapshot:
-            earnings_tags = dict(_earnings_snapshot)
-        else:
-            earnings_tags = get_earnings_tags_bulk(tickers, None)
-    except Exception as exc:
-        logger.warning("실적 태그 조회 실패: %s", exc)
-        earnings_tags = dict(_earnings_snapshot) if _earnings_snapshot else {}
     apply_earnings_tags_to_rows(rows, earnings_tags)
 
     sector_heatmap = compute_sector_heatmap(rows) if gap_active else []
@@ -2338,6 +2359,7 @@ def build_dashboard_payload() -> dict[str, Any]:
     }
 
     return {
+        "loading": False,
         "updated_at": datetime.now().isoformat(),
         "updated_at_et": meta_times["updated_at_et"],
         "updated_at_kst": meta_times["updated_at_kst"],
@@ -2373,7 +2395,7 @@ def build_dashboard_payload() -> dict[str, Any]:
         "kst_timeline": get_kst_timeline_info(now_et),
         "earnings_tags": earnings_tags,
         "macro_events": macro_events,
-        "earnings_pending": not bool(earnings_tags),
+        "earnings_pending": not bool(_earnings_snapshot),
         "features": {
             "telegram_configured": telegram_configured(),
             "public_api_key_required": bool(public_api_key()),
@@ -2394,6 +2416,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <title>미국 주식 주말 괴리율 대시보드</title>
+  <script>window.va=window.va||function(){(window.vaq=window.vaq||[]).push(arguments);};</script>
+  <script defer src="/_vercel/insights/script.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
   <style>
     :root {
@@ -3283,14 +3307,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     async function renderBody(d, opts = {}) {
       const gapOn = d.gap_active === true;
       const cols = gapCols();
-      const sorted = sortRows(d.rows, state.sortKey, state.sortAsc);
-      const rows = filterRows(sorted);
       const tbody = document.getElementById("tbody");
-      updateFilterCount(d.rows.length, rows.length);
       destroyChart();
 
+      if (d.loading) {
+        tbody.innerHTML = `<tr class="empty-row"><td colspan="${cols}">데이터 불러오는 중… (HL·환율·본장 마감)</td></tr>`;
+        updateFilterCount(0, 0);
+        return;
+      }
+
+      const sorted = sortRows(d.rows || [], state.sortKey, state.sortAsc);
+      const rows = filterRows(sorted);
+      updateFilterCount((d.rows || []).length, rows.length);
+
       if (rows.length === 0) {
-        tbody.innerHTML = `<tr class="empty-row"><td colspan="${cols}">「${esc(state.search.trim())}」 검색 결과 없음</td></tr>`;
+        const msg = state.search.trim()
+          ? `「${esc(state.search.trim())}」 검색 결과 없음`
+          : "표시할 종목 없음";
+        tbody.innerHTML = `<tr class="empty-row"><td colspan="${cols}">${msg}</td></tr>`;
         return;
       }
 
@@ -3721,6 +3755,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     renderAll(__INITIAL__, false);
+    if (__INITIAL__.loading) refresh();
     setInterval(refresh, 60000);
   </script>
 </body>
@@ -3734,8 +3769,7 @@ def index():
     token = (request.args.get("gap_preview") or "").strip()
     if secret and token and preview_tokens_match(token, secret):
         return redirect("/")
-    payload = build_dashboard_payload()
-    attach_earnings_to_payload(payload)
+    payload = build_shell_payload()
     html = HTML_TEMPLATE.replace("__INITIAL__", json.dumps(payload, ensure_ascii=False))
     return html
 
