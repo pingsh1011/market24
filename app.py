@@ -29,7 +29,7 @@ import yfinance as yf
 from flask import Flask, Response, jsonify, redirect, render_template_string, request
 
 GAP_PREVIEW_COOKIE = "m24_gap_pv"
-APP_BUILD = "perf-v2"
+APP_BUILD = "ui-read-v1"
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -2472,7 +2472,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <style>
     :root {
       --bg: #0d1117; --surface: #161b22; --border: #30363d;
-      --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+      --text: #e6edf3; --text-sub: rgba(230, 237, 243, 0.85);
+      --muted: #8b949e; --accent: #58a6ff;
       --red: #f85149; --green: #3fb950; --gray: #6e7681;
     }
     body.gap-mode {
@@ -2490,106 +2491,176 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       box-shadow: 0 0 24px rgba(126, 231, 135, 0.06);
     }
     body.gap-mode .panel-box { border-color: rgba(126, 231, 135, 0.25); }
-    body.gap-mode tbody tr.row-selected {
+    body.gap-mode tbody tr.row-selected,
+    body.gap-mode .stock-card.row-selected {
       background: rgba(126, 231, 135, 0.1) !important;
       box-shadow: inset 3px 0 0 #7ee787;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: "Segoe UI", -apple-system, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; padding: 2rem 1.5rem; }
+    body { font-family: "Segoe UI", -apple-system, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; padding: 1.5rem 1rem; line-height: 1.45; }
     .container { max-width: 1200px; margin: 0 auto; }
-    header { margin-bottom: 1.75rem; }
-    h1 { font-size: 1.6rem; font-weight: 600; margin-bottom: 0.4rem; }
-    .subtitle { color: var(--muted); font-size: 0.92rem; line-height: 1.5; }
-    .meta { display: flex; flex-wrap: wrap; gap: 0.65rem; margin-top: 1rem; font-size: 0.82rem; color: var(--muted); }
-    .meta span { background: var(--surface); border: 1px solid var(--border); padding: 0.35rem 0.75rem; border-radius: 6px; }
-    .legend, .info-banner, .error-banner { margin-bottom: 1rem; font-size: 0.85rem; line-height: 1.5; }
-    .legend { display: flex; flex-wrap: wrap; gap: 1rem; }
+    header { margin-bottom: 1.25rem; }
+    h1 { font-size: 1.5rem; font-weight: 600; margin-bottom: 0.35rem; }
+    .subtitle-row { display: flex; align-items: flex-start; gap: 0.65rem; flex-wrap: wrap; }
+    .subtitle { color: var(--muted); font-size: 0.9375rem; line-height: 1.5; flex: 1; min-width: 200px; }
+    .help-toggle {
+      padding: 0.35rem 0.65rem; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--muted); cursor: pointer; font-size: 0.8125rem;
+      white-space: nowrap;
+    }
+    .help-toggle:hover, .help-toggle.active { color: var(--accent); border-color: var(--accent); }
+    .help-panel {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+      padding: 0.85rem 1rem; margin-top: 0.65rem; font-size: 0.875rem; line-height: 1.55; color: var(--text-sub);
+    }
+    .help-panel.hidden { display: none; }
+    .help-panel strong { color: var(--text); }
+    .meta { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; font-size: 0.8125rem; color: var(--muted); }
+    .meta span { background: var(--surface); border: 1px solid var(--border); padding: 0.35rem 0.7rem; border-radius: 6px; }
+    .legend, .info-banner, .error-banner { margin-bottom: 0.75rem; font-size: 0.875rem; line-height: 1.5; }
+    .legend { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; }
     .legend-item { display: flex; align-items: center; gap: 0.4rem; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
     .dot.red { background: var(--red); } .dot.green { background: var(--green); } .dot.gray { background: var(--gray); }
-    .info-banner { background: rgba(88,166,255,0.08); border: 1px solid rgba(88,166,255,0.35); color: var(--accent); padding: 0.75rem 1rem; border-radius: 8px; }
-    .error-banner { background: rgba(248,81,73,0.1); border: 1px solid rgba(248,81,73,0.4); color: var(--red); padding: 0.75rem 1rem; border-radius: 8px; }
+    .info-banner { background: rgba(88,166,255,0.08); border: 1px solid rgba(88,166,255,0.35); color: var(--accent); padding: 0.65rem 0.9rem; border-radius: 8px; }
+    .error-banner { background: rgba(248,81,73,0.1); border: 1px solid rgba(248,81,73,0.4); color: var(--red); padding: 0.65rem 0.9rem; border-radius: 8px; }
     .status-active { color: var(--green); } .status-inactive { color: var(--muted); }
+    .summary-accordion {
+      background: rgba(126, 231, 135, 0.06); border: 1px solid rgba(126, 231, 135, 0.25);
+      border-radius: 8px; margin-bottom: 0.75rem; overflow: hidden;
+    }
+    .summary-accordion-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
+      padding: 0.65rem 0.9rem; cursor: pointer; font-size: 0.875rem; color: #c9f0c9;
+    }
+    .summary-accordion-head:hover { background: rgba(126, 231, 135, 0.08); }
+    .summary-accordion-head .headline { font-weight: 600; color: #7ee787; }
+    .summary-accordion-body {
+      padding: 0 0.9rem 0.85rem; font-size: 0.875rem; line-height: 1.6; color: var(--text-sub);
+    }
+    .summary-accordion-body.hidden { display: none; }
+    .summary-accordion-toggle { color: var(--muted); font-size: 0.8125rem; white-space: nowrap; }
     .toolbar {
-      display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; flex-wrap: wrap;
+      display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; flex-wrap: wrap;
     }
     .search-input {
-      flex: 1; min-width: 220px; max-width: 420px;
+      flex: 1; min-width: 180px; max-width: 420px;
       padding: 0.55rem 0.85rem; border-radius: 8px;
       border: 1px solid var(--border); background: var(--surface);
-      color: var(--text); font-size: 0.9rem; outline: none;
+      color: var(--text); font-size: 0.9375rem; outline: none;
     }
     .search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(88,166,255,0.15); }
     .search-input::placeholder { color: var(--muted); }
-    .filter-count { color: var(--muted); font-size: 0.82rem; white-space: nowrap; }
-    .empty-row td { text-align: center; padding: 2rem; color: var(--muted); }
-    tbody tr.row-selectable { cursor: pointer; }
+    .filter-count { color: var(--muted); font-size: 0.8125rem; white-space: nowrap; }
+    .empty-row td, .cards-empty { text-align: center; padding: 2rem; color: var(--muted); }
+    tbody tr.row-selectable, .stock-card { cursor: pointer; }
     tbody tr.row-selected { background: rgba(88,166,255,0.12) !important; box-shadow: inset 3px 0 0 var(--accent); }
     tr.chart-insert-row { scroll-margin-top: 52px; }
     tr.chart-insert-row td { padding: 0; background: #131920; border-bottom: 2px solid var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+    .chart-insert-card { margin: 0.5rem 0 0.75rem; border: 2px solid var(--accent); border-radius: 10px; overflow: hidden; background: #131920; }
     .inline-chart-panel { padding: 1rem 1.25rem 1.25rem; }
     .hidden { display: none !important; }
     .chart-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem; gap: 1rem; }
     .chart-header h3 { font-size: 1rem; font-weight: 600; }
-    .chart-header .chart-sub { color: var(--muted); font-size: 0.78rem; margin-top: 0.15rem; }
+    .chart-header .chart-sub { color: var(--muted); font-size: 0.8125rem; margin-top: 0.15rem; }
     .chart-close {
       padding: 0.3rem 0.65rem; border-radius: 6px; border: 1px solid var(--border);
-      background: transparent; color: var(--muted); cursor: pointer; font-size: 0.78rem;
+      background: transparent; color: var(--muted); cursor: pointer; font-size: 0.8125rem;
     }
     .chart-close:hover { color: var(--text); border-color: var(--muted); }
     .chart-wrap { position: relative; height: 280px; }
-    .chart-loading { color: var(--muted); font-size: 0.88rem; padding: 1.5rem; text-align: center; }
-    .chart-stats { display: flex; flex-wrap: wrap; gap: 0.65rem; margin-top: 0.75rem; font-size: 0.78rem; color: var(--muted); }
+    .chart-loading { color: var(--muted); font-size: 0.875rem; padding: 1.5rem; text-align: center; }
+    .chart-stats { display: flex; flex-wrap: wrap; gap: 0.65rem; margin-top: 0.75rem; font-size: 0.8125rem; color: var(--muted); }
     .chart-stats span { background: var(--bg); border: 1px solid var(--border); padding: 0.25rem 0.55rem; border-radius: 6px; }
-    .chart-error { color: var(--red); font-size: 0.85rem; padding: 1rem; }
+    .chart-error { color: var(--red); font-size: 0.875rem; padding: 1rem; }
+    .cards-wrap { display: none; flex-direction: column; gap: 0.65rem; margin-bottom: 0.75rem; }
+    .stock-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 0.85rem 1rem; transition: background 0.12s ease;
+    }
+    .stock-card:hover { background: rgba(88,166,255,0.04); }
+    .card-head { margin-bottom: 0.65rem; }
+    .card-hero { margin-bottom: 0.65rem; }
+    .card-hero-label { font-size: 0.8125rem; color: var(--muted); margin-bottom: 0.15rem; }
+    .card-hero-val { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .card-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.5rem; font-size: 0.8125rem; }
+    .card-lbl { display: block; color: var(--muted); font-size: 0.75rem; margin-bottom: 0.1rem; }
+    .card-val { font-weight: 600; font-variant-numeric: tabular-nums; }
+    .card-foot { display: flex; flex-wrap: wrap; gap: 0.35rem 0.65rem; align-items: center; margin-top: 0.65rem; padding-top: 0.55rem; border-top: 1px solid var(--border); }
     .table-wrap { overflow-x: auto; overflow-y: auto; max-height: 75vh; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    thead th { text-align: left; padding: 0.85rem 1rem; background: #1c2128; color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; border-bottom: 1px solid var(--border); white-space: nowrap; cursor: default; user-select: none; position: sticky; top: 0; z-index: 1; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9375rem; }
+    thead th {
+      text-align: left; padding: 0.75rem 0.85rem; background: #1c2128; color: var(--muted);
+      font-weight: 600; font-size: 0.8125rem; border-bottom: 1px solid var(--border);
+      white-space: nowrap; cursor: default; user-select: none; position: sticky; top: 0; z-index: 2;
+    }
     thead th.sortable { cursor: pointer; } thead th.sortable:hover { color: var(--text); }
-    tbody tr { border-bottom: 1px solid var(--border); }
+    thead th.col-ticker, tbody td.col-ticker {
+      position: sticky; left: 0; z-index: 1; background: var(--surface);
+      min-width: 140px; max-width: 200px; box-shadow: 2px 0 6px rgba(0,0,0,0.15);
+    }
+    thead th.col-ticker { z-index: 3; background: #1c2128; }
+    tbody tr:nth-child(even) { background: rgba(255,255,255,0.02); }
+    tbody tr:nth-child(even) td.col-ticker { background: #181d24; }
     tbody tr:hover { background: rgba(88,166,255,0.06); }
-    td { padding: 0.85rem 1rem; vertical-align: middle; }
-    .ticker { font-weight: 600; color: var(--accent); }
-    .name, .sub { color: var(--muted); font-size: 0.8rem; margin-top: 0.15rem; }
-    .num { font-variant-numeric: tabular-nums; text-align: right; }
-    .gap.positive { color: var(--red); font-weight: 600; }
-    .gap.negative { color: var(--green); font-weight: 600; }
-    .gap.neutral { color: var(--muted); }
-    .badge { display: inline-block; padding: 0.25rem 0.65rem; border-radius: 999px; font-size: 0.76rem; font-weight: 600; white-space: nowrap; }
+    tbody tr:hover td.col-ticker { background: #1a2330; }
+    tbody tr { border-bottom: 1px solid var(--border); }
+    td { padding: 0.75rem 0.85rem; vertical-align: middle; line-height: 1.45; }
+    .ticker-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.45rem; }
+    .ticker-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.4rem; width: 100%; }
+    .ticker { font-weight: 600; color: var(--accent); font-size: 0.9375rem; }
+    .ticker-name { color: var(--text-sub); font-size: 0.8125rem; font-weight: 400; }
+    .ticker-name::before { content: "·"; margin-right: 0.35rem; color: var(--muted); }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.25rem; width: 100%; }
+    .mini-chip {
+      display: inline-block; font-size: 0.8125rem; padding: 0.1rem 0.4rem; border-radius: 4px;
+      background: rgba(110,118,129,0.12); color: var(--muted); border: 1px solid var(--border);
+    }
+    .row-actions { display: inline-flex; gap: 0.2rem; margin-left: auto; opacity: 0.55; transition: opacity 0.12s; }
+    tbody tr:hover .row-actions, .stock-card:hover .row-actions { opacity: 1; }
+    .sub { color: var(--text-sub); font-size: 0.8125rem; margin-top: 0.15rem; }
+    .num { font-variant-numeric: tabular-nums; text-align: right; color: var(--text); }
+    .gap { font-size: 1.05em; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .gap.positive { color: var(--red); }
+    .gap.negative { color: var(--green); }
+    .gap.neutral { color: var(--muted); font-weight: 500; }
+    .badge { display: inline-block; padding: 0.2rem 0.55rem; border-radius: 999px; font-size: 0.8125rem; font-weight: 600; white-space: nowrap; }
     .badge.bubble { background: rgba(248,81,73,0.15); color: var(--red); border: 1px solid rgba(248,81,73,0.35); }
     .badge.oversold { background: rgba(63,185,80,0.15); color: var(--green); border: 1px solid rgba(63,185,80,0.35); }
     .badge.normal { background: rgba(110,118,129,0.15); color: var(--gray); border: 1px solid rgba(110,118,129,0.35); }
-    .hint { color: var(--muted); font-size: 0.78rem; margin-top: 0.25rem; }
+    .hint { color: var(--muted); font-size: 0.8125rem; }
     .na { color: var(--muted); font-style: italic; }
     .na.pending { opacity: 0.65; }
-    footer { margin-top: 1.5rem; color: var(--muted); font-size: 0.8rem; text-align: center; }
+    footer { margin-top: 1.25rem; color: var(--muted); font-size: 0.8125rem; text-align: center; line-height: 1.6; }
+    .footer-meta { margin-top: 0.25rem; font-size: 0.75rem; }
     .pulse { animation: pulse 1s ease; }
     @keyframes pulse { 0% { opacity: 0.5; } 100% { opacity: 1; } }
     .tool-btn {
-      padding: 0.45rem 0.75rem; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--surface); color: var(--muted); cursor: pointer; font-size: 0.82rem;
+      padding: 0.45rem 0.65rem; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--muted); cursor: pointer; font-size: 0.8125rem;
     }
+    .tool-btn .btn-label { margin-left: 0.2rem; }
     .tool-btn:hover { color: var(--text); border-color: var(--accent); }
     .tool-btn.active { color: var(--accent); border-color: var(--accent); background: rgba(88,166,255,0.1); }
     .kst-timeline-wrap, .sector-heatmap-wrap { margin-bottom: 1rem; }
     .panel-box {
       background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.15rem;
     }
-    .panel-title { font-size: 0.85rem; font-weight: 600; margin-bottom: 0.65rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .panel-title { font-size: 0.8125rem; font-weight: 600; margin-bottom: 0.65rem; color: var(--muted); letter-spacing: 0.02em; }
     .kst-bar { height: 10px; background: #0d1117; border-radius: 999px; overflow: hidden; margin: 0.5rem 0; border: 1px solid var(--border); }
     .kst-bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), #3fb950); border-radius: 999px; transition: width 0.4s ease; }
-    .kst-meta { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; font-size: 0.78rem; color: var(--muted); }
-    .kst-markers { display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted); margin-top: 0.35rem; }
+    .kst-meta { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; font-size: 0.8125rem; color: var(--muted); }
+    .kst-markers { display: flex; justify-content: space-between; font-size: 0.8125rem; color: var(--muted); margin-top: 0.35rem; }
     .heatmap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 0.55rem; }
     .heat-cell {
       border-radius: 8px; padding: 0.55rem 0.65rem; border: 1px solid var(--border);
-      font-size: 0.78rem; cursor: pointer; transition: transform 0.12s ease, box-shadow 0.12s ease;
+      font-size: 0.8125rem; cursor: pointer; transition: transform 0.12s ease, box-shadow 0.12s ease;
     }
     .heat-cell:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,0.25); }
     .heat-cell.active { outline: 2px solid var(--accent); outline-offset: 2px; }
     .sector-filter-chip {
       display: inline-flex; align-items: center; gap: 0.35rem;
-      padding: 0.35rem 0.65rem; border-radius: 999px; font-size: 0.78rem;
+      padding: 0.35rem 0.65rem; border-radius: 999px; font-size: 0.8125rem;
       background: rgba(88,166,255,0.12); border: 1px solid var(--accent); color: var(--accent);
     }
     body.gap-mode .sector-filter-chip {
@@ -2603,23 +2674,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       background: rgba(210, 153, 34, 0.12);
       border: 1px solid rgba(210, 153, 34, 0.45);
       color: #e3b341;
-      padding: 0.65rem 1rem;
+      padding: 0.65rem 0.9rem;
       border-radius: 8px;
       margin-bottom: 0.75rem;
-      font-size: 0.84rem;
+      font-size: 0.875rem;
       line-height: 1.5;
     }
     .preview-banner a { color: #58a6ff; }
-    .weekend-summary {
-      background: rgba(126, 231, 135, 0.08);
-      border: 1px solid rgba(126, 231, 135, 0.3);
-      border-radius: 8px; padding: 0.85rem 1rem; margin-bottom: 0.75rem;
-      font-size: 0.86rem; line-height: 1.65; color: #c9f0c9;
-    }
-    .weekend-summary .summary-head { font-weight: 600; color: #7ee787; margin-bottom: 0.35rem; }
     .hl-link {
-      display: inline-block; margin-left: 0.35rem; font-size: 0.68rem; color: var(--muted);
-      text-decoration: none; vertical-align: middle; padding: 0.1rem 0.35rem;
+      display: inline-block; font-size: 0.8125rem; color: var(--muted);
+      text-decoration: none; padding: 0.1rem 0.35rem;
       border: 1px solid var(--border); border-radius: 4px;
     }
     .hl-link:hover { color: var(--accent); border-color: var(--accent); }
@@ -2629,40 +2693,38 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .heat-cell.neutral { background: rgba(110,118,129,0.1); }
     .pin-btn {
       background: none; border: none; cursor: pointer; color: var(--muted); font-size: 1rem;
-      padding: 0; margin-right: 0.35rem; line-height: 1; vertical-align: middle;
+      padding: 0; line-height: 1; vertical-align: middle;
     }
     .pin-btn.pinned { color: #f0c14b; }
     .pin-btn:hover { color: #f0c14b; }
-    .liq-badge { display: inline-block; font-size: 0.68rem; padding: 0.12rem 0.4rem; border-radius: 4px; margin-top: 0.2rem; }
+    .liq-badge { display: inline-block; font-size: 0.8125rem; padding: 0.1rem 0.4rem; border-radius: 4px; }
     .liq-high { background: rgba(63,185,80,0.12); color: var(--green); }
     .liq-medium { background: rgba(110,118,129,0.15); color: var(--gray); }
     .liq-low { background: rgba(248,81,73,0.12); color: var(--red); }
-    .trust-badge { display: inline-block; font-size: 0.68rem; padding: 0.12rem 0.4rem; border-radius: 4px; margin-top: 0.2rem; }
+    .trust-badge { display: inline-block; font-size: 0.8125rem; padding: 0.15rem 0.45rem; border-radius: 4px; font-weight: 600; }
     .trust-high { background: rgba(63,185,80,0.12); color: var(--green); }
     .trust-medium { background: rgba(110,118,129,0.15); color: var(--gray); }
     .trust-low { background: rgba(248,81,73,0.12); color: var(--red); }
     .cmp-btn {
       background: none; border: 1px solid var(--border); border-radius: 4px;
-      color: var(--muted); cursor: pointer; font-size: 0.65rem; padding: 0.1rem 0.35rem;
-      margin-left: 0.25rem; vertical-align: middle;
+      color: var(--muted); cursor: pointer; font-size: 0.8125rem; padding: 0.1rem 0.35rem;
     }
     .cmp-btn.active { color: var(--accent); border-color: var(--accent); background: rgba(88,166,255,0.1); }
     body.gap-mode .cmp-btn.active { color: #7ee787; border-color: #7ee787; background: rgba(126,231,135,0.1); }
     .accuracy-grid, .trust-rank-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 0.55rem; }
-    .stat-cell { border-radius: 8px; padding: 0.55rem 0.65rem; border: 1px solid var(--border); font-size: 0.78rem; }
+    .stat-cell { border-radius: 8px; padding: 0.55rem 0.65rem; border: 1px solid var(--border); font-size: 0.8125rem; }
     .stat-cell .stat-val { font-size: 1.1rem; font-weight: 600; margin-top: 0.15rem; }
     .compare-panel { margin-bottom: 0.75rem; overflow-x: auto; }
-    .compare-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    .compare-table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
     .compare-table th, .compare-table td { border: 1px solid var(--border); padding: 0.45rem 0.65rem; text-align: right; }
     .compare-table th:first-child, .compare-table td:first-child { text-align: left; }
-    .sector-tag { font-size: 0.68rem; color: var(--muted); margin-top: 0.15rem; }
     .timelapse-wrap { position: relative; height: 160px; margin-top: 0.75rem; }
-    .history-stats { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; font-size: 0.76rem; }
+    .history-stats { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; font-size: 0.8125rem; }
     .history-stats span { background: var(--bg); border: 1px solid var(--border); padding: 0.25rem 0.5rem; border-radius: 6px; color: var(--muted); }
-    .chart-section-title { font-size: 0.78rem; color: var(--muted); margin-top: 1rem; margin-bottom: 0.35rem; font-weight: 600; }
+    .chart-section-title { font-size: 0.8125rem; color: var(--muted); margin-top: 1rem; margin-bottom: 0.35rem; font-weight: 600; }
     .alert-panel {
       background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-      padding: 0.85rem 1rem; margin-bottom: 0.75rem; font-size: 0.84rem;
+      padding: 0.85rem 1rem; margin-bottom: 0.75rem; font-size: 0.875rem;
     }
     .alert-panel.hidden { display: none; }
     .alert-row { display: flex; flex-wrap: wrap; gap: 0.65rem 1rem; align-items: center; margin-top: 0.5rem; }
@@ -2671,36 +2733,48 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       width: 4.5rem; padding: 0.3rem 0.45rem; border-radius: 6px;
       border: 1px solid var(--border); background: var(--bg); color: var(--text);
     }
-    .alert-status { font-size: 0.78rem; color: var(--muted); margin-top: 0.45rem; }
-    .earn-badge, .macro-badge {
-      display: inline-block; font-size: 0.72rem; padding: 0.15rem 0.45rem; border-radius: 4px;
-      margin-left: 0.35rem; vertical-align: middle; font-weight: 600;
+    .alert-status { font-size: 0.8125rem; color: var(--muted); margin-top: 0.45rem; }
+    .earn-badge {
+      display: inline-block; font-size: 0.8125rem; padding: 0.1rem 0.4rem; border-radius: 4px;
+      font-weight: 600;
     }
     .earn-amc { background: rgba(210, 153, 34, 0.15); color: #e3b341; border: 1px solid rgba(210, 153, 34, 0.35); }
     .earn-weekend { background: rgba(248, 81, 73, 0.12); color: var(--red); border: 1px solid rgba(248, 81, 73, 0.35); }
     .earn-bmo { background: rgba(88, 166, 255, 0.12); color: var(--accent); border: 1px solid rgba(88, 166, 255, 0.35); }
     .earn-near { background: rgba(110, 118, 129, 0.15); color: var(--gray); border: 1px solid rgba(110, 118, 129, 0.35); }
-    .macro-event { background: rgba(163, 113, 247, 0.12); color: #a371f7; border: 1px solid rgba(163, 113, 247, 0.35); }
-    .macro-banner {
-      background: rgba(163, 113, 247, 0.08); border: 1px solid rgba(163, 113, 247, 0.35);
-      color: #c9b1ff; padding: 0.65rem 1rem; border-radius: 8px; margin-bottom: 0.75rem; font-size: 0.84rem;
-    }
     .backtest-panel { margin-bottom: 0.75rem; }
-    .backtest-controls { display: flex; flex-wrap: wrap; gap: 0.65rem 1rem; align-items: center; margin-bottom: 0.65rem; font-size: 0.82rem; }
+    .backtest-controls { display: flex; flex-wrap: wrap; gap: 0.65rem 1rem; align-items: center; margin-bottom: 0.65rem; font-size: 0.875rem; }
     .backtest-controls select, .backtest-controls input {
       padding: 0.35rem 0.5rem; border-radius: 6px; border: 1px solid var(--border);
-      background: var(--bg); color: var(--text); font-size: 0.82rem;
+      background: var(--bg); color: var(--text); font-size: 0.875rem;
     }
-    .backtest-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; margin-top: 0.65rem; }
+    .backtest-table { width: 100%; border-collapse: collapse; font-size: 0.8125rem; margin-top: 0.65rem; }
     .backtest-table th, .backtest-table td { border: 1px solid var(--border); padding: 0.4rem 0.55rem; text-align: right; }
     .backtest-table th:first-child, .backtest-table td:first-child { text-align: left; }
+    @media (max-width: 768px) {
+      body { padding: 1rem 0.65rem; }
+      h1 { font-size: 1.25rem; }
+      .table-wrap { display: none; }
+      .cards-wrap { display: flex; }
+      .tool-btn .btn-label { display: none; }
+      .meta { font-size: 0.75rem; }
+      .meta span { padding: 0.3rem 0.5rem; }
+    }
+    @media (min-width: 769px) {
+      .cards-wrap { display: none !important; }
+      .table-wrap { display: block; }
+    }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
       <h1>미국 주식 주말 괴리율 대시보드</h1>
-      <p class="subtitle" id="subtitle"></p>
+      <div class="subtitle-row">
+        <p class="subtitle" id="subtitle"></p>
+        <button type="button" class="help-toggle" id="btn-help" title="용어·표시 설명">? 도움말</button>
+      </div>
+      <div class="help-panel hidden" id="help-panel"></div>
       <div class="meta" id="meta"></div>
     </header>
     <div id="banner"></div>
@@ -2721,21 +2795,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
     <div id="backtest-wrap" class="backtest-wrap hidden"></div>
     <div class="toolbar">
-      <input type="search" id="search" class="search-input" placeholder="티커·종목명 검색 (예: TSLA, 테슬라, 반도체)" autocomplete="off" />
-      <button type="button" id="btn-pinned" class="tool-btn" title="관심종목만">☆ 관심</button>
-      <button type="button" id="btn-kst" class="tool-btn" title="KST 타임라인">🕐 KST</button>
-      <button type="button" id="btn-alert" class="tool-btn" title="브라우저 알림 설정">🔔 알림</button>
-      <button type="button" id="btn-backtest" class="tool-btn" title="괴리 전략 백테스트">📈 백테스트</button>
+      <input type="search" id="search" class="search-input" placeholder="티커·종목명 검색 (예: TSLA, 테슬라)" autocomplete="off" />
+      <button type="button" id="btn-pinned" class="tool-btn" title="관심종목만">☆<span class="btn-label">관심</span></button>
+      <button type="button" id="btn-panels" class="tool-btn" title="분석 패널 (적중률·신뢰도)">📊<span class="btn-label">분석</span></button>
+      <button type="button" id="btn-kst" class="tool-btn" title="KST 타임라인">🕐<span class="btn-label">KST</span></button>
+      <button type="button" id="btn-alert" class="tool-btn" title="브라우저 알림 설정">🔔<span class="btn-label">알림</span></button>
+      <button type="button" id="btn-backtest" class="tool-btn" title="괴리 전략 백테스트">📈<span class="btn-label">백테스트</span></button>
       <span id="filter-count" class="filter-count"></span>
       <span id="sector-chip" class="sector-filter-chip hidden"></span>
     </div>
+    <div id="cards-wrap" class="cards-wrap"></div>
     <div class="table-wrap">
       <table>
         <thead id="thead"></thead>
         <tbody id="tbody"></tbody>
       </table>
     </div>
-    <footer>데이터: Yahoo Finance · Hyperliquid · 빗썸 USDT · Flask</footer>
+    <footer>
+      <div>데이터: Yahoo Finance · Hyperliquid · 빗썸 USDT · Flask</div>
+      <div class="footer-meta" id="footer-meta"></div>
+    </footer>
   </div>
   <script>
     const PINS_KEY = "market24_pins";
@@ -2752,6 +2831,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       earningsLoading: false,
       gapLoading: false,
       accuracyLoading: false,
+      helpOpen: false,
+      panelsOpen: false,
+      summaryOpen: false,
     };
     let priceChart = null;
     let timelapseChart = null;
@@ -2864,7 +2946,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     function fmtUsd(v) { return v == null ? null : "$" + v.toFixed(2); }
     function fmtKrw(v) { return v == null ? null : "₩" + v.toLocaleString("ko-KR"); }
-    function fmtGap(v) { return v == null ? null : (v >= 0 ? "+" : "") + v.toFixed(2) + "%"; }
+    function fmtGap(v) {
+      if (v == null) return null;
+      const arrow = v > 0.05 ? "▲ " : v < -0.05 ? "▼ " : "";
+      return arrow + (v >= 0 ? "+" : "") + v.toFixed(2) + "%";
+    }
     function esc(s) { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; }
 
     function matchesSearch(row, query) {
@@ -2969,7 +3055,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function renderAccuracyPanel(d) {
       const wrap = document.getElementById("accuracy-wrap");
       const acc = d.gap_accuracy;
-      if (!d.gap_active || !acc) {
+      if (!state.panelsOpen || !d.gap_active || !acc) {
         wrap.classList.add("hidden");
         wrap.innerHTML = "";
         return;
@@ -2995,7 +3081,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function renderTrustRankings(d) {
       const wrap = document.getElementById("trust-rank-wrap");
       const tr = d.trust_rankings;
-      if (!d.gap_active || !tr?.trusted?.length) {
+      if (!state.panelsOpen || !d.gap_active || !tr?.trusted?.length) {
         wrap.classList.add("hidden");
         wrap.innerHTML = "";
         return;
@@ -3140,39 +3226,66 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       renderComparePanel();
       renderBacktestPanel();
       document.getElementById("btn-pinned").classList.toggle("active", state.viewMode === "pinned");
+      document.getElementById("btn-panels").classList.toggle("active", state.panelsOpen);
       document.getElementById("btn-kst").classList.toggle("active", state.timeMode === "kst");
       document.getElementById("btn-backtest")?.classList.toggle("active", state.backtestOpen);
     }
 
+    function renderHelpPanel(d) {
+      const panel = document.getElementById("help-panel");
+      const btn = document.getElementById("btn-help");
+      btn.classList.toggle("active", state.helpOpen);
+      panel.classList.toggle("hidden", !state.helpOpen);
+      if (!state.helpOpen) return;
+      if (d?.gap_active) {
+        panel.innerHTML = `<strong>괴리 모드</strong> — ${esc(d.gap_window || "주말·휴장일")}에만 표시됩니다.<br>
+          <strong>본장 마감</strong> — 직전 거래일 애프터마켓(16~20시 ET) 종가 · 환율(네이버) 원화<br>
+          <strong>실시간가</strong> — Hyperliquid xyz · 빗썸 USDT 원화<br>
+          <strong>USD 괴리</strong> — HL vs 본장 마감 (%) · <strong>+2%↑</strong> 거품, <strong>−2%↓</strong> 과매도<br>
+          <strong>KRW 괴리</strong> — 본장(환율) vs HL(USDT) 환율 차이를 반영한 실질 괴리<br>
+          <strong>신뢰도</strong> — 유동성·괴리 크기 기반 참고 점수 (낮을수록 주의)`;
+      } else {
+        panel.innerHTML = `<strong>거래일 모드</strong> — Hyperliquid 실시간가 + 환율·빗썸 USDT만 표시합니다.<br>
+          본장 마감·괴리율·시장 진단은 <strong>${esc(d?.gap_window || "주말·미국 휴장일")}</strong>에 제공됩니다.`;
+      }
+    }
+
+    function renderFooterMeta(d) {
+      const el = document.getElementById("footer-meta");
+      if (!d) { el.textContent = ""; return; }
+      const parts = [];
+      parts.push(`종목 ${d.ticker_count ?? d.rows?.length ?? 0}개`);
+      parts.push("60초마다 자동 갱신");
+      if (d.gap_active && d.reference_date) parts.push(`기준일 ${d.reference_date}`);
+      el.textContent = parts.join(" · ");
+    }
+
     function renderMeta(d) {
       const items = [];
-      if (d.gap_active) {
-        items.push(`<span>기준 종가일: ${d.reference_date ? esc(d.reference_date) : "불러오는 중…"}</span>`);
-      }
-      if (state.timeMode === "kst") {
-        items.push(`<span id="refresh-time">갱신: ${esc(d.updated_at_kst)} (KST)</span>`);
-      } else {
-        items.push(`<span id="refresh-time">갱신: ${esc(d.updated_at_et)} · ${esc(d.updated_at_kst)}</span>`);
-      }
       items.push(`<span class="${d.gap_active ? "status-active status-gap" : "status-inactive"}">${esc(d.market_status)}</span>`);
       if (d.broker_fx) {
         const brokerChg = d.broker_change_pct != null
           ? ` (${d.broker_change_pct >= 0 ? "+" : ""}${d.broker_change_pct.toFixed(2)}%)`
           : "";
-        items.push(`<span>환율: ₩${Math.round(d.broker_fx).toLocaleString("ko-KR")}${brokerChg}</span>`);
+        items.push(`<span>환율 ₩${Math.round(d.broker_fx).toLocaleString("ko-KR")}${brokerChg}</span>`);
       }
       if (d.usdt_krw) {
         const usdtPrem = d.usdt_vs_broker_pct != null
-          ? ` · 환율 대비 ${d.usdt_vs_broker_pct >= 0 ? "+" : ""}${d.usdt_vs_broker_pct.toFixed(2)}%`
+          ? ` (환율 대비 ${d.usdt_vs_broker_pct >= 0 ? "+" : ""}${d.usdt_vs_broker_pct.toFixed(2)}%)`
           : "";
-        items.push(`<span>빗썸 USDT: ₩${Math.round(d.usdt_krw).toLocaleString("ko-KR")}${usdtPrem}</span>`);
+        items.push(`<span>USDT ₩${Math.round(d.usdt_krw).toLocaleString("ko-KR")}${usdtPrem}</span>`);
       }
-      items.push(`<span>60초마다 자동 갱신</span>`);
-      items.push(`<span>종목 ${d.ticker_count ?? d.rows.length}개 (Hyperliquid xyz)</span>`);
+      if (state.timeMode === "kst") {
+        items.push(`<span id="refresh-time">갱신 ${esc(d.updated_at_kst)}</span>`);
+      } else {
+        items.push(`<span id="refresh-time">갱신 ${esc(d.updated_at_kst)}</span>`);
+      }
       document.getElementById("meta").innerHTML = items.join("");
       document.getElementById("subtitle").innerHTML = d.gap_active
-        ? `직전 거래일 애프터마켓 마감가(환율 원화)와 Hyperliquid 실시간가(빗썸 USDT 원화)를 비교합니다.<br><strong>실질괴리(KRW)</strong> = 본장(환율) vs HL(USDT) 환율 차이를 반영한 괴리입니다.<br><strong>${esc(d.gap_window)}</strong>에만 표시됩니다.`
-        : `현재 <strong>거래일</strong>입니다. Hyperliquid 실시간가 + 환율·빗썸 USDT만 표시합니다.<br>본장 마감가·괴리율은 주말·미국 휴장일에 제공됩니다.`;
+        ? `본장 마감 vs Hyperliquid 실시간 괴리 · ${d.reference_date ? esc(d.reference_date) : "기준일 불러오는 중…"}`
+        : `Hyperliquid 실시간가 · 환율·빗썸 USDT (${esc(d.gap_window || "주말·휴장일")}에 괴리 표시)`;
+      renderHelpPanel(d);
+      renderFooterMeta(d);
     }
 
     function renderBanner(d) {
@@ -3183,41 +3296,55 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
       let html = "";
       if (d.reference_pending) {
-        html += `<div class="info-banner" style="margin-bottom:0.75rem">⏳ 본장 마감·괴리율 계산 중… (HL·환율은 이미 표시됨)</div>`;
+        html += `<div class="info-banner">⏳ 본장 마감·괴리율 계산 중… (HL·환율은 이미 표시됨)</div>`;
       }
       if (d.gap_preview) {
-        html += `<div class="preview-banner">🔒 <strong>본인 미리보기</strong> — 실제 주말이 아니며 다른 사람에게는 보이지 않습니다. 히스토리 CSV에도 기록되지 않습니다. <a href="/preview/exit">미리보기 종료</a></div>`;
+        html += `<div class="preview-banner">🔒 <strong>본인 미리보기</strong> — 실제 주말이 아니며 다른 사람에게는 보이지 않습니다. <a href="/preview/exit">미리보기 종료</a></div>`;
       }
+
+      const summaryParts = [];
       if (d.gap_active && d.weekend_summary) {
         const s = d.weekend_summary;
-        html += `<div class="weekend-summary">
-          <div class="summary-head">📊 주말 괴리 브리핑</div>
-          <div>${esc(s.headline)}</div>
-          <div>${esc(s.up_line)}</div>
-          <div>${esc(s.down_line)}</div>
-          ${s.sector_line ? `<div>${esc(s.sector_line)}</div>` : ""}
-        </div>`;
+        summaryParts.push(`<div><span class="headline">${esc(s.headline)}</span></div>`);
+        summaryParts.push(`<div>${esc(s.up_line)}</div><div>${esc(s.down_line)}</div>`);
+        if (s.sector_line) summaryParts.push(`<div>${esc(s.sector_line)}</div>`);
       }
       if (d.macro_events?.length) {
-        html += `<div class="macro-banner">📅 매크로 이벤트: ${d.macro_events.map(m => esc(m.label) + " (" + esc(m.date) + ")").join(" · ")}</div>`;
+        summaryParts.push(`<div>📅 매크로: ${d.macro_events.map(m => esc(m.label) + " (" + esc(m.date) + ")").join(" · ")}</div>`);
       }
       if (state.earningsLoading) {
-        html += `<div class="info-banner" id="earnings-loading-banner" style="margin-bottom:0.75rem">📣 실적 태그 불러오는 중… (yfinance)</div>`;
+        summaryParts.push(`<div>📣 실적 태그 불러오는 중…</div>`);
       } else if (d.earnings_tags && Object.keys(d.earnings_tags).length) {
         const names = Object.entries(d.earnings_tags).slice(0, 8).map(([t, v]) => `${t}(${v.tag})`).join(", ");
-        html += `<div class="info-banner" style="margin-bottom:0.75rem">📣 실적 일정: ${esc(names)}${Object.keys(d.earnings_tags).length > 8 ? " …" : ""}</div>`;
+        summaryParts.push(`<div>📣 실적: ${esc(names)}${Object.keys(d.earnings_tags).length > 8 ? " …" : ""}</div>`);
       }
       if (d.gap_active) {
-        html += `<div class="legend">
-          <div class="legend-item"><span class="dot red"></span> +2% 이상 — 거품(주의)</div>
-          <div class="legend-item"><span class="dot green"></span> −2% 이하 — 과매도(기회)</div>
-          <div class="legend-item"><span class="dot gray"></span> 그 외 — 정상</div>
-          <div class="legend-item">괴리율 큰 순 · ⇄ 비교(3) · 히트맵 섹터 필터 · 거래하기</div>
+        summaryParts.push(`<div class="legend" style="margin:0.5rem 0 0">
+          <div class="legend-item"><span class="dot red"></span> +2%↑ 거품</div>
+          <div class="legend-item"><span class="dot green"></span> −2%↓ 과매도</div>
+          <div class="legend-item"><span class="dot gray"></span> 그 외 정상</div>
+        </div>`);
+      } else if (!d.gap_active) {
+        summaryParts.push(`<div>거래일 모드 — 괴리·진단 미표시 (${esc(d.gap_window)})</div>`);
+      }
+
+      if (summaryParts.length) {
+        const headline = d.gap_active && d.weekend_summary
+          ? esc(d.weekend_summary.headline)
+          : "요약";
+        html += `<div class="summary-accordion">
+          <div class="summary-accordion-head" id="summary-toggle" role="button" tabindex="0">
+            <span class="headline">📊 ${headline}</span>
+            <span class="summary-accordion-toggle">${state.summaryOpen ? "접기 ▲" : "자세히 ▼"}</span>
+          </div>
+          <div class="summary-accordion-body${state.summaryOpen ? "" : " hidden"}" id="summary-body">${summaryParts.join("")}</div>
         </div>`;
-      } else {
-        html += `<div class="info-banner">현재 <strong>거래일</strong>입니다. 본장 마감가·괴리율·시장 진단은 <strong>표시하지 않습니다</strong>.<br>표시 구간: ${esc(d.gap_window)}</div>`;
       }
       el.innerHTML = html;
+      document.getElementById("summary-toggle")?.addEventListener("click", () => {
+        state.summaryOpen = !state.summaryOpen;
+        renderBanner(d);
+      });
     }
 
     function sortRows(rows, key, asc) {
@@ -3236,18 +3363,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function renderHead(gapActive) {
       if (gapActive) {
         document.getElementById("thead").innerHTML = `<tr>
-          <th>종목</th>
-          <th class="sortable num" data-key="reference_close" style="text-align:right">본장 마감가 (AH)</th>
-          <th class="sortable num" data-key="hl_price" style="text-align:right">실시간가</th>
-          <th class="sortable num" data-key="gap_pct" style="text-align:right">괴리(USD) ▼</th>
-          <th class="sortable num" data-key="krw_gap_pct" style="text-align:right">실질괴리(KRW)</th>
-          <th class="sortable num" data-key="trust_score" style="text-align:right">신뢰도</th>
-          <th>시장 진단</th>
-          <th>월요일 갭 힌트</th>
+          <th class="col-ticker">종목</th>
+          <th class="sortable num" data-key="reference_close" style="text-align:right" title="직전 거래일 애프터마켓(16~20시 ET) 종가">본장 마감</th>
+          <th class="sortable num" data-key="hl_price" style="text-align:right" title="Hyperliquid xyz 실시간">실시간가</th>
+          <th class="sortable num" data-key="gap_pct" style="text-align:right" title="HL vs 본장 마감 (%)">USD 괴리 ▼</th>
+          <th class="sortable num" data-key="krw_gap_pct" style="text-align:right" title="환율(네이버) vs USDT(빗썸) 반영 괴리">KRW 괴리</th>
+          <th class="sortable num" data-key="trust_score" style="text-align:right" title="유동성·괴리 크기 기반 참고 점수">신뢰도</th>
+          <th title="괴리율 기반 시장 상태">진단</th>
+          <th title="HL 주말 괴리 기반 월요일 갭 예상">월요일 힌트</th>
         </tr>`;
       } else {
         document.getElementById("thead").innerHTML = `<tr>
-          <th>종목</th>
+          <th class="col-ticker">종목</th>
           <th class="sortable num" data-key="hl_price" style="text-align:right">현재가 (USD)</th>
           <th class="sortable num" data-key="hl_price_krw" style="text-align:right">현재가 (KRW)</th>
         </tr>`;
@@ -3270,19 +3397,59 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function tickerCellHtml(r) {
       const pinned = isPinned(r.ticker);
       const compared = state.compare.includes(r.ticker);
-      const liq = r.liquidity_label
-        ? `<div class="liq-badge ${esc(r.liquidity_class || "")}">${esc(r.liquidity_label)}</div>` : "";
-      const trust = r.trust_label
-        ? `<div class="trust-badge ${esc(r.trust_class || "")}">${esc(r.trust_label)}${r.trust_score != null ? " · " + r.trust_score : ""}</div>` : "";
-      const earn = r.earnings_tag
-        ? `<span class="earn-badge ${esc(r.earnings_tag_class || "earn-amc")}" title="${esc(r.earnings_note || "")}">${esc(r.earnings_tag)}</span>` : "";
-      const sector = r.sector ? `<div class="sector-tag">${esc(r.sector)}</div>` : "";
+      const chips = [];
+      if (r.sector) chips.push(`<span class="mini-chip">${esc(r.sector)}</span>`);
+      if (r.liquidity_label) chips.push(`<span class="liq-badge ${esc(r.liquidity_class || "")}">${esc(r.liquidity_label)}</span>`);
+      if (r.earnings_tag) {
+        chips.push(`<span class="earn-badge ${esc(r.earnings_tag_class || "earn-amc")}" title="${esc(r.earnings_note || "")}">${esc(r.earnings_tag)}</span>`);
+      }
       const hlLink = r.hl_url
-        ? `<a class="hl-link" href="${esc(r.hl_url)}" target="_blank" rel="noopener noreferrer" title="Hyperliquid에서 거래하기" onclick="event.stopPropagation()">거래하기</a>` : "";
+        ? `<a class="hl-link" href="${esc(r.hl_url)}" target="_blank" rel="noopener noreferrer" title="Hyperliquid 거래" onclick="event.stopPropagation()">HL</a>` : "";
       const cmpBtn = `<button type="button" class="cmp-btn${compared ? " active" : ""}" data-cmp="${esc(r.ticker)}" title="비교 (최대 3)">⇄</button>`;
-      return `<button type="button" class="pin-btn${pinned ? " pinned" : ""}" data-pin="${esc(r.ticker)}" title="관심종목">${pinned ? "★" : "☆"}</button>
-        <div class="ticker" style="display:inline">${esc(r.ticker)}${earn}${hlLink}${cmpBtn}</div>
-        <div class="name">${esc(r.name)}</div>${sector}${liq}${trust}`;
+      const chipRow = chips.length ? `<div class="chip-row">${chips.join("")}</div>` : "";
+      return `<div class="ticker-cell">
+        <div class="ticker-line">
+          <button type="button" class="pin-btn${pinned ? " pinned" : ""}" data-pin="${esc(r.ticker)}" title="관심종목">${pinned ? "★" : "☆"}</button>
+          <span class="ticker">${esc(r.ticker)}</span>
+          <span class="ticker-name">${esc(r.name)}</span>
+          <span class="row-actions">${hlLink}${cmpBtn}</span>
+        </div>${chipRow}
+      </div>`;
+    }
+
+    function cardHtml(r, gapOn) {
+      const pending = state.data?.reference_pending === true;
+      const pend = '<span class="na pending">…</span>';
+      const selected = state.selectedTicker === r.ticker;
+      if (gapOn) {
+        const krwGap = r.krw_gap_pct != null ? fmtGap(r.krw_gap_pct) : (pending ? pend : "—");
+        const gapUsd = r.gap_pct != null ? fmtGap(r.gap_pct) : (pending ? pend : "—");
+        const gapCls = esc(r.krw_gap_class || r.gap_class || "neutral");
+        return `<article class="stock-card${selected ? " row-selected" : ""}" data-ticker="${esc(r.ticker)}">
+          <div class="card-head">${tickerCellHtml(r)}</div>
+          <div class="card-hero">
+            <div class="card-hero-label">KRW 괴리</div>
+            <div class="card-hero-val gap ${gapCls}">${krwGap}</div>
+          </div>
+          <div class="card-grid">
+            <div><span class="card-lbl">HL</span><span class="card-val">${r.hl_price != null ? fmtUsd(r.hl_price) : "—"}</span></div>
+            <div><span class="card-lbl">본장</span><span class="card-val">${r.reference_close != null ? fmtUsd(r.reference_close) : (pending ? pend : "—")}</span></div>
+            <div><span class="card-lbl">USD 괴리</span><span class="card-val gap ${esc(r.gap_class || "")}">${gapUsd}</span></div>
+          </div>
+          ${r.diagnosis || r.monday_hint || r.trust_score != null ? `<div class="card-foot">
+            ${r.diagnosis ? `<span class="badge ${esc(r.badge_class)}">${esc(r.diagnosis)}</span>` : ""}
+            ${r.trust_score != null ? `<span class="trust-badge ${esc(r.trust_class || "")}">${r.trust_score}점</span>` : ""}
+            ${r.monday_hint ? `<span class="hint">${esc(r.monday_hint)}</span>` : ""}
+          </div>` : ""}
+        </article>`;
+      }
+      return `<article class="stock-card${selected ? " row-selected" : ""}" data-ticker="${esc(r.ticker)}">
+        <div class="card-head">${tickerCellHtml(r)}</div>
+        <div class="card-grid" style="grid-template-columns:1fr 1fr">
+          <div><span class="card-lbl">USD</span><span class="card-val">${r.hl_price != null ? fmtUsd(r.hl_price) : "—"}</span></div>
+          <div><span class="card-lbl">KRW</span><span class="card-val">${r.hl_price_krw != null ? fmtKrw(r.hl_price_krw) : "—"}</span></div>
+        </div>
+      </article>`;
     }
 
     function dataRowHtml(r, gapOn) {
@@ -3293,7 +3460,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const krwSub = r.krw_price_component_pct != null && r.usdt_vs_broker_pct != null
           ? `<div class="sub">주가 ${r.krw_price_component_pct >= 0 ? "+" : ""}${r.krw_price_component_pct.toFixed(2)}% · USDT ${r.usdt_vs_broker_pct >= 0 ? "+" : ""}${r.usdt_vs_broker_pct.toFixed(2)}%</div>` : "";
         return `<tr class="row-selectable${state.selectedTicker === r.ticker ? " row-selected" : ""}" data-ticker="${esc(r.ticker)}">
-          <td>${tickerCellHtml(r)}</td>
+          <td class="col-ticker">${tickerCellHtml(r)}</td>
           <td class="num">${r.reference_close != null ? fmtUsd(r.reference_close) + (r.reference_close_krw ? `<div class="sub">${fmtKrw(r.reference_close_krw)}</div>` : "") : (pending ? pend : '<span class="na">N/A</span>')}</td>
           <td class="num">${r.hl_price != null ? fmtUsd(r.hl_price) + (r.hl_price_krw ? `<div class="sub">${fmtKrw(r.hl_price_krw)}</div>` : "") + (r.hl_asset ? `<div class="sub">${esc(r.hl_asset)}</div>` : "") : '<span class="na">N/A</span>'}</td>
           <td class="num">${r.gap_pct != null ? `<span class="gap ${esc(r.gap_class)}">${fmtGap(r.gap_pct)}</span>` : (pending ? pend : '<span class="na">—</span>')}</td>
@@ -3304,7 +3471,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </tr>`;
       }
       return `<tr class="row-selectable${state.selectedTicker === r.ticker ? " row-selected" : ""}" data-ticker="${esc(r.ticker)}">
-        <td>${tickerCellHtml(r)}</td>
+        <td class="col-ticker">${tickerCellHtml(r)}</td>
         <td class="num">${r.hl_price != null ? fmtUsd(r.hl_price) + (r.hl_asset ? `<div class="sub">${esc(r.hl_asset)}</div>` : "") : '<span class="na">N/A</span>'}</td>
         <td class="num">${r.hl_price_krw != null ? fmtKrw(r.hl_price_krw) : '<span class="na">N/A</span>'}</td>
       </tr>`;
@@ -3313,7 +3480,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function chartInsertRowHtml(cols, ticker, name) {
       return `<tr class="chart-insert-row" data-chart-for="${esc(ticker)}">
         <td colspan="${cols}">
-          <div class="inline-chart-panel">
+          ${chartPanelInnerHtml(ticker, name)}
+        </td>
+      </tr>`;
+    }
+
+    function chartInsertCardHtml(ticker, name) {
+      return `<div class="chart-insert-card" data-chart-for="${esc(ticker)}">${chartPanelInnerHtml(ticker, name)}</div>`;
+    }
+
+    function chartPanelInnerHtml(ticker, name) {
+      return `<div class="inline-chart-panel">
             <div class="chart-header">
               <div>
                 <h3>${esc(ticker)} · ${esc(name)}</h3>
@@ -3328,13 +3505,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="timelapse-wrap gap-only-section hidden"><canvas class="timelapse-canvas"></canvas></div>
             <div class="chart-section-title">괴리 히스토리</div>
             <div class="history-stats"></div>
-          </div>
-        </td>
-      </tr>`;
+          </div>`;
     }
 
     function removeChartRow() {
       document.querySelector("tr.chart-insert-row")?.remove();
+      document.querySelector(".chart-insert-card")?.remove();
+    }
+
+    function findTickerEl(ticker) {
+      return document.querySelector(`tr.row-selectable[data-ticker="${CSS.escape(ticker)}"]`)
+        || document.querySelector(`.stock-card[data-ticker="${CSS.escape(ticker)}"]`);
+    }
+
+    function insertChartAfterTickerEl(rowEl, ticker, rowData) {
+      removeChartRow();
+      const gapOn = state.data?.gap_active === true;
+      const cols = gapCols();
+      if (rowEl.matches(".stock-card")) {
+        rowEl.insertAdjacentHTML("afterend", chartInsertCardHtml(ticker, rowData?.name || ticker));
+      } else {
+        rowEl.insertAdjacentHTML("afterend", chartInsertRowHtml(cols, ticker, rowData?.name || ticker));
+      }
+      rowEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
 
     function rowDataFor(ticker) {
@@ -3361,18 +3554,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function gapCols() { return state.data?.gap_active ? 8 : 3; }
 
     function insertChartAfterRow(rowEl, ticker, rowData) {
-      rowEl.insertAdjacentHTML("afterend", chartInsertRowHtml(gapCols(), ticker, rowData?.name || ticker));
-      rowEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      insertChartAfterTickerEl(rowEl, ticker, rowData);
     }
 
     async function renderBody(d, opts = {}) {
       const gapOn = d.gap_active === true;
       const cols = gapCols();
       const tbody = document.getElementById("tbody");
+      const cardsWrap = document.getElementById("cards-wrap");
       destroyChart();
 
       if (d.loading) {
         tbody.innerHTML = `<tr class="empty-row"><td colspan="${cols}">데이터 불러오는 중… (HL·환율)</td></tr>`;
+        cardsWrap.innerHTML = `<div class="cards-empty">데이터 불러오는 중…</div>`;
         updateFilterCount(0, 0);
         return;
       }
@@ -3386,20 +3580,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           ? `「${esc(state.search.trim())}」 검색 결과 없음`
           : "표시할 종목 없음";
         tbody.innerHTML = `<tr class="empty-row"><td colspan="${cols}">${msg}</td></tr>`;
+        cardsWrap.innerHTML = `<div class="cards-empty">${msg}</div>`;
         return;
       }
 
-      let html = "";
+      let tableHtml = "";
+      let cardsHtml = "";
       for (const r of rows) {
-        html += dataRowHtml(r, gapOn);
+        tableHtml += dataRowHtml(r, gapOn);
+        cardsHtml += cardHtml(r, gapOn);
         if (state.selectedTicker === r.ticker) {
-          html += chartInsertRowHtml(cols, r.ticker, r.name);
+          tableHtml += chartInsertRowHtml(cols, r.ticker, r.name);
+          cardsHtml += chartInsertCardHtml(r.ticker, r.name);
         }
       }
-      tbody.innerHTML = html;
+      tbody.innerHTML = tableHtml;
+      cardsWrap.innerHTML = cardsHtml;
 
       if (state.selectedTicker && opts.loadChart !== false) {
-        const rowEl = document.querySelector(`tr.row-selectable[data-ticker="${CSS.escape(state.selectedTicker)}"]`);
+        const rowEl = findTickerEl(state.selectedTicker);
         if (rowEl) rowEl.scrollIntoView({ block: "nearest" });
         await loadInlineChart(state.selectedTicker, rowDataFor(state.selectedTicker));
       }
@@ -3423,7 +3622,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.querySelectorAll(".row-selected").forEach(r => r.classList.remove("row-selected"));
 
       state.selectedTicker = ticker;
-      const rowEl = document.querySelector(`tr.row-selectable[data-ticker="${CSS.escape(ticker)}"]`);
+      const rowEl = findTickerEl(ticker);
       if (!rowEl) {
         state.selectedTicker = null;
         return;
@@ -3431,12 +3630,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       rowEl.classList.add("row-selected");
       const rowData = rowDataFor(ticker);
-      insertChartAfterRow(rowEl, ticker, rowData);
+      insertChartAfterTickerEl(rowEl, ticker, rowData);
       await loadInlineChart(ticker, rowData);
     }
 
     async function loadInlineChart(ticker, rowData) {
-      const insertRow = document.querySelector(`tr.chart-insert-row[data-chart-for="${CSS.escape(ticker)}"]`);
+      const insertRow = document.querySelector(`tr.chart-insert-row[data-chart-for="${CSS.escape(ticker)}"]`)
+        || document.querySelector(`.chart-insert-card[data-chart-for="${CSS.escape(ticker)}"]`);
       if (!insertRow) return;
 
       const panel = insertRow.querySelector(".inline-chart-panel");
@@ -3772,6 +3972,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     });
 
     document.getElementById("tbody").addEventListener("click", (e) => {
+      handleRowInteraction(e);
+    });
+
+    document.getElementById("cards-wrap").addEventListener("click", (e) => {
+      handleRowInteraction(e);
+      const card = e.target.closest(".stock-card[data-ticker]");
+      if (card && !e.target.closest("[data-pin]") && !e.target.closest("[data-cmp]") && !e.target.closest("a") && !e.target.closest("[data-action=close-chart]")) {
+        selectTicker(card.dataset.ticker);
+      }
+    });
+
+    function handleRowInteraction(e) {
       const pinBtn = e.target.closest("[data-pin]");
       if (pinBtn) { togglePin(pinBtn.dataset.pin, e); return; }
       const cmpBtn = e.target.closest("[data-cmp]");
@@ -3782,9 +3994,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
       const tr = e.target.closest("tr.row-selectable[data-ticker]");
       if (tr) selectTicker(tr.dataset.ticker);
-    });
+    }
 
     document.getElementById("sector-heatmap-wrap").addEventListener("click", onSectorHeatmapClick);
+
+    document.getElementById("btn-panels").addEventListener("click", () => {
+      state.panelsOpen = !state.panelsOpen;
+      if (state.data) {
+        renderExtras(state.data);
+        if (state.panelsOpen && state.data.gap_active && !state.data.gap_accuracy) loadAccuracyAsync();
+      }
+    });
+
+    document.getElementById("btn-help").addEventListener("click", () => {
+      state.helpOpen = !state.helpOpen;
+      if (state.data) renderHelpPanel(state.data);
+    });
 
     document.getElementById("btn-pinned").addEventListener("click", () => {
       state.viewMode = state.viewMode === "pinned" ? "all" : "pinned";
